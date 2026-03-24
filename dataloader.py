@@ -14,8 +14,10 @@ from monai.transforms import (
     RandFlipd,
     RandRotate90d, ToDeviced,
 )
+from monai.transforms import Resize
 from monai.data import Dataset, DataLoader
-from monai.transforms.transform import Transform
+from monai.transforms.transform import Transform, MapTransform
+from monai.data import CacheDataset
 
 
 # --------------------------
@@ -186,7 +188,10 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
 
         # --- Training transforms ---
         train_transforms = Compose([
-            LoadImaged(keys=["image", "prostate", "urethra", "rectum"]),
+            LoadImaged(
+                keys=["image", "prostate", "urethra", "rectum"],
+                dtype=np.float32
+            ),
             EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
             ScaleIntensityd(keys=["image"]),
             ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
@@ -200,7 +205,10 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
 
         # --- Validation transforms ---
         val_transforms = Compose([
-            LoadImaged(keys=["image", "prostate", "urethra", "rectum"]),
+            LoadImaged(
+                keys=["image", "prostate", "urethra", "rectum"],
+                dtype=np.float32
+            ),
             EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
             ScaleIntensityd(keys=["image"]),
             ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
@@ -209,39 +217,83 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
             ToTensord(keys=["image", "label"]),
         ])
 
-        train_ds = Dataset(train_data, transform=train_transforms)
-        val_ds = Dataset(val_data, transform=val_transforms)
+        train_ds = CacheDataset(train_data, transform=train_transforms, cache_rate=1, num_workers=num_workers)
+        val_ds = CacheDataset(val_data, transform=val_transforms,cache_rate=1, num_workers=num_workers)
 
-        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, persistent_workers=True)
+        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True, persistent_workers=True)
 
         return train_loader, val_loader
 
+
     else:
-        class AddChannel(Transform):
+
+        class StackAnnotations(Transform):
+            """
+            Stack multiple GT masks into shape:
+            (N_annotations, C, H, W, D)
+            """
+
             def __init__(self, keys):
                 self.keys = keys
 
             def __call__(self, data):
                 for key in self.keys:
-                    arr = data[key]
-                    if arr.ndim == 3:
-                        data[key] = arr[np.newaxis, ...]
+                    paths = data[key]
+                    if isinstance(paths, list):
+                        masks = []
+                        for p in paths:
+                            arr = nib.load(p).get_fdata()
+                            if arr.ndim == 3:
+                                arr = arr[np.newaxis, ...]
+                            masks.append(arr)
+                        data[key] = np.stack(masks, axis=0)
+                return data
+
+        class ResizeAnnotationsd(MapTransform):
+            def __init__(self, keys, spatial_size):
+                super().__init__(keys)
+                self.spatial_size = spatial_size
+                self.resizer = Resize(spatial_size=spatial_size, mode="nearest")
+
+            def __call__(self, data):
+                for key in self.keys:
+                    if key in data:
+                        ann = data[key]  # (N, 1, H, W, D)
+
+                        resized = []
+                        for i in range(ann.shape[0]):
+                            resized.append(self.resizer(ann[i]))
+
+                        data[key] = np.stack(resized, axis=0)
+
                 return data
 
         test_data = all_data["test"]
 
         test_transforms = Compose([
             LoadImaged(keys=["image"]),
-            LoadMeanMaskd(keys=["prostate", "urethra", "rectum"]),
-            AddChannel(keys=["image", "prostate", "urethra", "rectum"]),
+            StackAnnotations(keys=["prostate", "urethra", "rectum"]),
+            EnsureChannelFirstd(keys=["image"]),
             ScaleIntensityd(keys=["image"]),
             ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
-            ResizeD(keys=["prostate", "urethra", "rectum"], spatial_size=(256, 256, 64), mode="nearest"),
-            ConcatItemsd(keys=["prostate", "urethra", "rectum"], name="label", dim=0),
-            ToTensord(keys=["image", "label"]),
+            ResizeAnnotationsd(
+                keys=["prostate", "urethra", "rectum"],
+                spatial_size=(256, 256, 64)
+            ),
+            ToTensord(keys=["image", "prostate", "urethra", "rectum"]),
+
         ])
 
-        test_ds = Dataset(test_data, transform=test_transforms)
-        test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+        test_ds = CacheDataset(test_data, transform=test_transforms,cache_rate=1, num_workers=num_workers)
+
+        test_loader = DataLoader(
+            test_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=True
+
+        )
+
         return test_loader

@@ -10,6 +10,7 @@ def convert_labels(labels):
     """Convert multi-channel labels to single channel efficiently"""
     labels_single = torch.zeros_like(labels[:, 0:1])
     labels_single[labels[:, 0:1] > 0] = 1
+    labels_single[labels[:, 1:2] > 0] = 2
     labels_single[labels[:, 2:3] > 0] = 3
     return labels_single
 
@@ -38,7 +39,7 @@ if __name__ == '__main__':
     model = ProbabilisticUnet3D(
         input_channels=1,
         num_classes=4,
-        num_filters=[32, 64, 128, 192], #reduce
+        num_filters=[16, 32, 64, 128],
         latent_dim=6,
         no_convs_fcomb=4,
         beta=5.0

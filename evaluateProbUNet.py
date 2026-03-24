@@ -4,8 +4,11 @@ import numpy as np
 import csv
 import matplotlib.pyplot as plt
 from tqdm import tqdm
+from scipy.spatial.distance import cdist
+from scipy.optimize import linear_sum_assignment
 
-from dataloader import get_dataloaders
+#from dataloader import get_dataloaders
+from ValDataloader import get_dataloaders
 from probabilisticUNet import ProbabilisticUnet3D
 
 
@@ -19,7 +22,7 @@ num_samples = 8
 threshold = 0.5
 batch_size = 1
 
-out_dir = "probunet3d_results"
+out_dir = "probunet3d_results_test"
 os.makedirs(out_dir, exist_ok=True)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -36,23 +39,127 @@ def dice_3d(pred, target, eps=1e-6):
     return (2 * intersection + eps) / (denom + eps)
 
 
+def dice_np(a, b, eps=1e-6):
+
+    intersection = np.sum(a * b)
+    return (2 * intersection + eps) / (np.sum(a) + np.sum(b) + eps)
+
+
+def dice_distance(a, b):
+
+    return 1 - dice_np(a, b)
+
+def rbf_kernel(X, Y, sigma=1.0):
+    dists = cdist(X, Y, metric='sqeuclidean')
+    return np.exp(-dists / (2 * sigma**2))
+
+def calibration_scores(probs, targets, n_bins=15):
+
+    """
+    probs:   (N, C, H, W, D) softmax probabilities
+    targets: (N, C, H, W, D) one-hot ground truth
+    """
+
+    probs = probs.reshape(-1)
+    targets = targets.reshape(-1).float()
+
+    bins = torch.linspace(0, 1, n_bins + 1, device=probs.device)
+
+    ece = 0.0
+    ace = 0.0
+    valid_bins = 0
+
+    for i in range(n_bins):
+
+        mask = (probs >= bins[i]) & (probs < bins[i+1])
+
+        if mask.sum() > 0:
+
+            bin_conf = probs[mask].mean()
+            bin_acc = targets[mask].mean()
+
+            bin_error = torch.abs(bin_acc - bin_conf)
+
+            ece += (mask.sum().float() / probs.numel()) * bin_error
+
+            ace += bin_error
+            valid_bins += 1
+
+    if valid_bins > 0:
+        ace = ace / valid_bins
+
+    return ece.item(), ace.item()
+
+def ncc_3d(pred, target, eps=1e-8):
+
+    """
+    pred, target: torch tensors (B,1,H,W,D) or (H,W,D)
+    """
+
+    if pred.dim() == 5:
+        pred = pred.reshape(-1)
+        target = target.reshape(-1)
+    else:
+        pred = pred.flatten()
+        target = target.flatten()
+
+    pred = pred - pred.mean()
+    target = target - target.mean()
+
+    numerator = torch.sum(pred * target)
+    denominator = torch.sqrt(torch.sum(pred**2) * torch.sum(target**2) + eps)
+
+    return (numerator / denominator).item()
+
 # -----------------------------
-# Auto zoom helper
+# GED
 # -----------------------------
-def crop_to_body(img, margin=20):
+def generalized_energy_distance(preds, gts):
 
-    mask = img > np.percentile(img, 5)
-    coords = np.argwhere(mask)
+    d_sy = np.mean([dice_distance(p, g) for p in preds for g in gts])
+    d_ss = np.mean([dice_distance(p1, p2) for p1 in preds for p2 in preds])
+    d_yy = np.mean([dice_distance(g1, g2) for g1 in gts for g2 in gts])
 
-    y0, x0 = coords.min(axis=0)
-    y1, x1 = coords.max(axis=0)
+    return 2 * d_sy - d_ss - d_yy
 
-    y0 = max(y0 - margin, 0)
-    x0 = max(x0 - margin, 0)
-    y1 = min(y1 + margin, img.shape[0])
-    x1 = min(x1 + margin, img.shape[1])
 
-    return y0, y1, x0, x1
+# -----------------------------
+# Hungarian Matching
+# -----------------------------
+def hungarian_matching(preds, gts):
+
+    cost = np.zeros((len(preds), len(gts)))
+
+    for i, p in enumerate(preds):
+        for j, g in enumerate(gts):
+            cost[i, j] = dice_distance(p, g)
+
+    row_ind, col_ind = linear_sum_assignment(cost)
+
+    return cost[row_ind, col_ind].mean()
+
+
+# -----------------------------
+# MMD
+# -----------------------------
+def maximum_mean_discrepancy(X, Y, sigma=1):
+    X_flat = np.array([x.flatten() for x in X])
+    Y_flat = np.array([y.flatten() for y in Y])
+
+    Kxx = rbf_kernel(X_flat, X_flat, sigma)
+    Kyy = rbf_kernel(Y_flat, Y_flat, sigma)
+    Kxy = rbf_kernel(X_flat, Y_flat, sigma)
+
+    n = X_flat.shape[0]
+    m = Y_flat.shape[0]
+
+    mmd = (
+        (Kxx.sum() - np.trace(Kxx)) / (n * (n - 1))
+        + (Kyy.sum() - np.trace(Kyy)) / (m * (m - 1))
+        - 2 * Kxy.mean()
+    )
+
+    return mmd
 
 
 # -----------------------------
@@ -61,7 +168,7 @@ def crop_to_body(img, margin=20):
 test_loader = get_dataloaders(
     root_dir=root_dir,
     batch_size=batch_size,
-    dataset_type="extendedPart"
+    dataset_type="basePart"
 )
 
 
@@ -71,7 +178,7 @@ test_loader = get_dataloaders(
 model = ProbabilisticUnet3D(
     input_channels=1,
     num_classes=4,
-    num_filters=[32, 64, 128, 192],
+    num_filters=[16, 32, 64, 128],
     latent_dim=6,
     no_convs_fcomb=4,
     beta=5.0
@@ -89,135 +196,139 @@ print("Loaded checkpoint:", checkpoint_path)
 # Evaluation
 # -----------------------------
 all_results = []
-case_idx = 0
 
 with torch.no_grad():
 
-    for batch in tqdm(test_loader, desc="Evaluating"):
-
+    for case_idx, batch in enumerate(tqdm(test_loader, desc="Evaluating")):
         images = batch["image"].to(device)
-        labels = batch["label"].to(device)
 
-        B,C,H,W,D = images.shape
+        gt_prostate = batch["prostate"].to(device)
+        gt_urethra  = batch["urethra"].to(device)
+        gt_rectum   = batch["rectum"].to(device)
 
-        gt_prostate = labels[:,0:1]
-        gt_urethra = labels[:,1:2]
-        gt_rectum = labels[:,2:3]
+        B = images.shape[0]
 
+        # =====================================================
+        # Generate probabilistic samples
+        # =====================================================
         samples = []
 
         for _ in range(num_samples):
-
             model.forward(images, None, training=False)
             logits = model.sample(testing=True)
+
             probs = torch.softmax(logits, dim=1)
             samples.append(probs)
 
         samples = torch.stack(samples)
-        mean_prob = torch.mean(samples, dim=0)
 
-        pred_prostate = mean_prob[:,1:2]
-        pred_urethra = mean_prob[:,2:3]
-        pred_rectum = mean_prob[:,3:4]
+        mean_prob = samples.mean(dim=0)
 
+        pred_prostate = mean_prob[:, 1:2]
+        pred_urethra  = mean_prob[:, 2:3]
+        pred_rectum   = mean_prob[:, 3:4]
 
+        # =====================================================
+        # Calibration metrics (use mean GT)
+        # =====================================================
+        gt_prostate_mean = gt_prostate.mean(dim=1)
+        gt_urethra_mean  = gt_urethra.mean(dim=1)
+        gt_rectum_mean   = gt_rectum.mean(dim=1)
+
+        ece_p, ace_p = calibration_scores(pred_prostate, gt_prostate_mean)
+        ece_u, ace_u = calibration_scores(pred_urethra, gt_urethra_mean)
+        ece_r, ace_r = calibration_scores(pred_rectum,  gt_rectum_mean)
+
+        ncc_prob_p = ncc_3d(pred_prostate, gt_prostate_mean)
+        ncc_prob_u = ncc_3d(pred_urethra,  gt_urethra_mean)
+        ncc_prob_r = ncc_3d(pred_rectum,   gt_rectum_mean)
+
+        # =====================================================
+        # Dice (binary, use mean GT)
+        # =====================================================
         pred_prostate_bin = (pred_prostate > threshold).float()
-        pred_urethra_bin = (pred_urethra > threshold).float()
-        pred_rectum_bin = (pred_rectum > threshold).float()
+        pred_urethra_bin  = (pred_urethra  > threshold).float()
+        pred_rectum_bin   = (pred_rectum   > threshold).float()
 
-        gt_prostate_bin = (gt_prostate > threshold).float()
-        gt_urethra_bin = (gt_urethra > threshold).float()
-        gt_rectum_bin = (gt_rectum > threshold).float()
+        gt_prostate_bin = (gt_prostate_mean > threshold).float()
+        gt_urethra_bin  = (gt_urethra_mean  > threshold).float()
+        gt_rectum_bin   = (gt_rectum_mean   > threshold).float()
 
-        dice_p = dice_3d(pred_prostate_bin, gt_prostate_bin).cpu().numpy().tolist()
-        dice_u = dice_3d(pred_urethra_bin, gt_urethra_bin).cpu().numpy().tolist()
-        dice_r = dice_3d(pred_rectum_bin, gt_rectum_bin).cpu().numpy().tolist()
+        dice_p = dice_3d(pred_prostate_bin, gt_prostate_bin).item()
+        dice_u = dice_3d(pred_urethra_bin,  gt_urethra_bin).item()
+        dice_r = dice_3d(pred_rectum_bin,   gt_rectum_bin).item()
 
-
+        # =====================================================
+        # Distribution metrics
+        # =====================================================
         for b in range(B):
 
+            gt_p = gt_prostate[b]
+            gt_u = gt_urethra[b]
+            gt_r = gt_rectum[b]
+
+            N_p = gt_p.shape[0]
+            N_u = gt_u.shape[0]
+            N_r = gt_r.shape[0]
+
+            gt_samples_p = [gt_p[g, 0].cpu().numpy() for g in range(N_p)]
+            gt_samples_u = [gt_u[g, 0].cpu().numpy() for g in range(N_u)]
+            gt_samples_r = [gt_r[g, 0].cpu().numpy() for g in range(N_r)]
+
+            pred_samples_p = []
+            pred_samples_u = []
+            pred_samples_r = []
+
+            for s in range(num_samples):
+                sample = samples[s, b]
+
+                pred_samples_p.append(sample[1].cpu().numpy())
+                pred_samples_u.append(sample[2].cpu().numpy())
+                pred_samples_r.append(sample[3].cpu().numpy())
+
+            # Distribution metrics
+            ged_p = generalized_energy_distance(pred_samples_p, gt_samples_p)
+            ged_u = generalized_energy_distance(pred_samples_u, gt_samples_u)
+            ged_r = generalized_energy_distance(pred_samples_r, gt_samples_r)
+
+            mmd_p = maximum_mean_discrepancy(pred_samples_p, gt_samples_p)
+            mmd_u = maximum_mean_discrepancy(pred_samples_u, gt_samples_u)
+            mmd_r = maximum_mean_discrepancy(pred_samples_r, gt_samples_r)
+
+            hm_p = hungarian_matching(pred_samples_p, gt_samples_p)
+            hm_u = hungarian_matching(pred_samples_u, gt_samples_u)
+            hm_r = hungarian_matching(pred_samples_r, gt_samples_r)
+
             all_results.append({
-                "case": f"case_{case_idx}",
-                "dice_prostate": dice_p[b],
-                "dice_urethra": dice_u[b],
-                "dice_rectum": dice_r[b],
+                "case": f"case_{case_idx}_batch_{b}",
+
+                "dice_prostate": dice_p,
+                "dice_urethra": dice_u,
+                "dice_rectum": dice_r,
+
+                "ece_prostate": float(ece_p),
+                "ace_prostate": float(ace_p),
+                "ece_urethra": float(ece_u),
+                "ace_urethra": float(ace_u),
+                "ece_rectum": float(ece_r),
+                "ace_rectum": float(ace_r),
+
+                "ged_prostate": ged_p,
+                "ged_urethra": ged_u,
+                "ged_rectum": ged_r,
+
+                "mmd_prostate": mmd_p,
+                "mmd_urethra": mmd_u,
+                "mmd_rectum": mmd_r,
+
+                "hm_prostate": hm_p,
+                "hm_urethra": hm_u,
+                "hm_rectum": hm_r,
+
+                "NCC_prostate": ncc_prob_p,
+                "NCC_urethra": ncc_prob_u,
+                "NCC_rectum": ncc_prob_r,
             })
-
-
-            if case_idx % 5 == 0:
-
-                mid_slice = D // 2
-
-                img = images[b,0,:,:,mid_slice].cpu().numpy()
-
-                gt_p = gt_prostate[b,0,:,:,mid_slice].cpu().numpy()
-                gt_u = gt_urethra[b,0,:,:,mid_slice].cpu().numpy()
-                gt_r = gt_rectum[b,0,:,:,mid_slice].cpu().numpy()
-
-                prob_p = pred_prostate[b,0,:,:,mid_slice].cpu().numpy()
-                prob_u = pred_urethra[b,0,:,:,mid_slice].cpu().numpy()
-                prob_r = pred_rectum[b,0,:,:,mid_slice].cpu().numpy()
-
-
-                # Auto zoom
-                y0,y1,x0,x1 = crop_to_body(img)
-
-                img = img[y0:y1,x0:x1]
-                gt_p = gt_p[y0:y1,x0:x1]
-                gt_u = gt_u[y0:y1,x0:x1]
-                gt_r = gt_r[y0:y1,x0:x1]
-
-                prob_p = prob_p[y0:y1,x0:x1]
-                prob_u = prob_u[y0:y1,x0:x1]
-                prob_r = prob_r[y0:y1,x0:x1]
-
-                fig, axes = plt.subplots(2, 3, figsize=(14, 8))
-
-                # ---- GT ----
-                axes[0, 0].imshow(img, cmap="gray")
-                im0 = axes[0, 0].imshow(gt_p, cmap="jet", alpha=0.6, vmin=0, vmax=1)
-                axes[0, 0].set_title("GT Prostate")
-                plt.colorbar(im0, ax=axes[0, 0])
-
-                axes[0, 1].imshow(img, cmap="gray")
-                im1 = axes[0, 1].imshow(gt_u, cmap="jet", alpha=0.6, vmin=0, vmax=1)
-                axes[0, 1].set_title("GT Urethra")
-                plt.colorbar(im1, ax=axes[0, 1])
-
-                axes[0, 2].imshow(img, cmap="gray")
-                im2 = axes[0, 2].imshow(gt_r, cmap="jet", alpha=0.6, vmin=0, vmax=1)
-                axes[0, 2].set_title("GT Rectum")
-                plt.colorbar(im2, ax=axes[0, 2])
-
-                axes[1, 0].imshow(img, cmap="gray")
-                im3 = axes[1, 0].imshow(prob_p, cmap="jet", alpha=0.6, vmin=0, vmax=1)
-                axes[1, 0].set_title("Pred Prostate (prob)")
-                plt.colorbar(im3, ax=axes[1, 0])
-
-                axes[1, 1].imshow(img, cmap="gray")
-                im4 = axes[1, 1].imshow(prob_u, cmap="jet", alpha=0.6, vmin=0, vmax=1)
-                axes[1, 1].set_title("Pred Urethra (prob)")
-                plt.colorbar(im4, ax=axes[1, 1])
-
-                axes[1, 2].imshow(img, cmap="gray")
-                im5 = axes[1, 2].imshow(prob_r, cmap="jet", alpha=0.6, vmin=0, vmax=1)
-                axes[1, 2].set_title("Pred Rectum (prob)")
-                plt.colorbar(im5, ax=axes[1, 2])
-
-                for ax in axes.flat:
-                    ax.axis("off")
-
-                plt.tight_layout()
-
-                plt.savefig(
-                    os.path.join(out_dir,f"overlay_case_{case_idx}.png"),
-                    bbox_inches="tight"
-                )
-
-                plt.close()
-
-
-            case_idx += 1
 
 
 # -----------------------------
@@ -229,7 +340,18 @@ with open(csv_path,"w",newline="") as f:
 
     writer = csv.DictWriter(
         f,
-        fieldnames=["case","dice_prostate","dice_urethra","dice_rectum"]
+        fieldnames=[
+            "case",
+
+            "dice_prostate","dice_urethra","dice_rectum",
+            "ece_prostate", "ace_prostate",
+            "ece_urethra", "ace_urethra",
+            "ece_rectum", "ace_rectum",
+            "ged_prostate","ged_urethra","ged_rectum",
+            "mmd_prostate","mmd_urethra","mmd_rectum",
+            "hm_prostate","hm_urethra","hm_rectum",
+            "NCC_prostate","NCC_urethra","NCC_rectum"
+        ]
     )
 
     writer.writeheader()

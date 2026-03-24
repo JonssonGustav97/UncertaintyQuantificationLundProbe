@@ -1,0 +1,28 @@
+# Default ignored files
+/shelf/
+/workspace.xml
+# Editor-based HTTP Client requests
+/httpRequests/
+# Datasource local storage ignored files
+/dataSources/
+/dataSources.local.xml
+
+# datasets
+F:/dataset/
+*.nii
+*.nrrd
+
+# model checkpoints
+checkpoints/
+*.pth
+
+# outputs
+probunet3d_results/
+
+# python stuff
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+.idea/

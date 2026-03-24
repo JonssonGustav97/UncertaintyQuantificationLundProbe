@@ -5,6 +5,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from monai.losses import DiceLoss
 from torch.distributions import Normal, Independent, kl
 import numpy as np
 
@@ -16,6 +17,31 @@ def init_weights(m):
         nn.init.xavier_uniform_(m.weight)
         if m.bias is not None:
             nn.init.constant_(m.bias, 0)
+
+def soft_dice_loss(pred, target, smooth=1e-5):
+    """
+    pred: (B, C, H, W)
+    target: (B,H,W) OR (B,1,H,W) OR (B,1,1,H,W)
+    """
+
+    pred = torch.softmax(pred, dim=1)
+    while target.ndim > 3:
+        target = target.squeeze(1)
+
+    target = target.long()
+    target_onehot = torch.nn.functional.one_hot(
+        target, num_classes=pred.shape[1]
+    )
+    if target_onehot.ndim == 5:
+        target_onehot = target_onehot.squeeze(1)
+
+    target_onehot = target_onehot.permute(0, 3, 1, 2).contiguous().float()
+    dims = (0, 2, 3)
+    intersection = torch.sum(pred * target_onehot, dims)
+    union = torch.sum(pred + target_onehot, dims)
+    dice = (2. * intersection + smooth) / (union + smooth)
+
+    return 1 - dice.mean()
 
 def init_weights_orthogonal_normal(m):
     """Applies orthogonal initialization to Conv and Linear layers."""
@@ -282,6 +308,11 @@ class ProbabilisticUnet3D(nn.Module):
         self.no_convs_fcomb = no_convs_fcomb
         self.initializers = {'w': 'he_normal', 'b': 'normal'}
         self.beta = beta
+        self.dice_loss_fn = DiceLoss(
+            include_background=True,
+            to_onehot_y=True,
+            softmax=True
+        )
 
         self.unet = Unet3D(self.input_channels, self.num_classes, self.num_filters, self.initializers,
                            apply_last_layer=False, padding=True).to(device)
@@ -334,16 +365,10 @@ class ProbabilisticUnet3D(nn.Module):
         return kl_div
 
     def elbo(self, segm, analytic_kl=True, reconstruct_posterior_mean=False):
-        """
-        Returns negative ELBO (i.e. loss to minimize). Also stores reconstruction_loss and kl in self.* for logging.
-        """
-        # Use CrossEntropyLoss for multi-class segmentation
         criterion = nn.CrossEntropyLoss()
 
-        # Sample z from posterior
         z_posterior = self.posterior_latent_space.rsample()
 
-        # Compute KL divergence
         self.kl = torch.mean(
             self.kl_divergence(
                 analytic=analytic_kl,
@@ -352,23 +377,26 @@ class ProbabilisticUnet3D(nn.Module):
             )
         )
 
-        # Reconstruct from latent sample
         self.reconstruction = self.reconstruct(
             use_posterior_mean=reconstruct_posterior_mean,
             calculate_posterior=False,
             z_posterior=z_posterior
-        )  # shape: [B, num_classes, D, H, W]
+        )
 
-        # Ensure segmentation tensor has correct shape and dtype
-        # Expected shape: [B, D, H, W]
-        if segm.ndim == 5:
+        if segm.ndim == 5:  # (B,1,1,H,W) or similar
             segm = segm.squeeze(1)
+        if segm.ndim == 4:  # (B,1,H,W)
+            segm = segm.squeeze(1)
+
         segm = segm.long()
 
-        # Compute CE loss between logits and class labels
-        self.reconstruction_loss = criterion(input=self.reconstruction, target=segm)
+        ce_loss = criterion(input=self.reconstruction, target=segm)
+        dice_loss = self.dice_loss_fn(self.reconstruction, segm.unsqueeze(1))
 
-        # Combine reconstruction + KL
+        lambda_dice = 0.3
+
+        self.reconstruction_loss = (1-lambda_dice)*ce_loss + lambda_dice * dice_loss
+
         loss = self.reconstruction_loss + self.beta * self.kl
 
         return loss
