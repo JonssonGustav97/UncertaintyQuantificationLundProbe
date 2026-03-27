@@ -393,7 +393,7 @@ class ProbabilisticUnet3D(nn.Module):
         ce_loss = criterion(input=self.reconstruction, target=segm)
         dice_loss = self.dice_loss_fn(self.reconstruction, segm.unsqueeze(1))
 
-        lambda_dice = 0.3
+        lambda_dice = 0.2
 
         self.reconstruction_loss = (1-lambda_dice)*ce_loss + lambda_dice * dice_loss
 

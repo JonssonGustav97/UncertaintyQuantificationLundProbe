@@ -18,6 +18,7 @@ from monai.transforms import Resize
 from monai.data import Dataset, DataLoader
 from monai.transforms.transform import Transform, MapTransform
 from monai.data import CacheDataset
+from monai.data import SmartCacheDataset
 
 
 # --------------------------
@@ -220,8 +221,8 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
         train_ds = CacheDataset(train_data, transform=train_transforms, cache_rate=1, num_workers=num_workers)
         val_ds = CacheDataset(val_data, transform=val_transforms,cache_rate=1, num_workers=num_workers)
 
-        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, persistent_workers=True)
-        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True, persistent_workers=True)
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, persistent_workers=False)
+        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True, persistent_workers=False)
 
         return train_loader, val_loader
 

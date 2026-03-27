@@ -15,7 +15,7 @@ from probabilisticUNet import ProbabilisticUnet3D
 # -----------------------------
 # Settings
 # -----------------------------
-checkpoint_path = "checkpoints/probunet3d_epoch_500.pth"
+checkpoint_path = "checkpoints/probunet3d_epoch_380.pth"
 root_dir = r"F:/dataset/LundProbe/lund-probe"
 
 num_samples = 8
@@ -181,7 +181,7 @@ model = ProbabilisticUnet3D(
     num_filters=[16, 32, 64, 128],
     latent_dim=6,
     no_convs_fcomb=4,
-    beta=5.0
+    beta=10.0
 ).to(device)
 
 checkpoint = torch.load(checkpoint_path, map_location=device)

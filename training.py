@@ -31,7 +31,7 @@ if __name__ == '__main__':
         batch_size=batch_size,
         num_workers=num_workers,
         dataset_type="basePart",
-        min_annotations=4,
+        min_annotations=2,
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -42,7 +42,7 @@ if __name__ == '__main__':
         num_filters=[16, 32, 64, 128],
         latent_dim=6,
         no_convs_fcomb=4,
-        beta=5.0
+        beta=10.0
     ).to(device)
 
     if device.type == 'cuda':
@@ -51,7 +51,11 @@ if __name__ == '__main__':
         scaler = None
 
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
-
+    scheduler = torch.optim.lr_scheduler.StepLR(
+        optimizer,
+        step_size=50,
+        gamma=0.5
+    )
     for epoch in range(num_epochs):
         model.train()
         train_loss = 0.0
@@ -86,7 +90,7 @@ if __name__ == '__main__':
             pbar.set_postfix({'loss': f'{loss.item():.4f}'})
 
         train_loss /= len(train_loader.dataset)
-
+        scheduler.step()
         # --- Validation ---
         model.eval()
         val_loss = 0.0
