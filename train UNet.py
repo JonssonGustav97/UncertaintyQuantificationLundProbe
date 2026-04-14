@@ -16,7 +16,6 @@ verbose = True
 # -------------------------- Configuration -------------------------- //
 
 def convert_labels(labels):
-    """Convert multi-channel labels to single channel efficiently"""
     labels_single = torch.zeros_like(labels[:, 0:1])
     labels_single[labels[:, 0:1] > 0] = 1
     labels_single[labels[:, 1:2] > 0] = 2
@@ -47,7 +46,7 @@ if __name__ == '__main__':
         batch_size=batch_size,
         num_workers=num_workers,
         dataset_type="basePart",
-        min_annotations=4,
+        min_annotations=2,
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

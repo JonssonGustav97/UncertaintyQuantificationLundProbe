@@ -2,6 +2,7 @@ import os
 import torch
 import numpy as np
 import csv
+from monai.metrics import HausdorffDistanceMetric, SurfaceDiceMetric
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 from scipy.spatial.distance import cdist
@@ -15,7 +16,7 @@ from probabilisticUNet import ProbabilisticUnet3D
 # -----------------------------
 # Settings
 # -----------------------------
-checkpoint_path = "checkpoints/probunet3d_epoch_380.pth"
+checkpoint_path = "checkpoints\working/probunet3d_epoch_500.pth"
 root_dir = r"F:/dataset/LundProbe/lund-probe"
 
 num_samples = 8
@@ -38,6 +39,25 @@ def dice_3d(pred, target, eps=1e-6):
 
     return (2 * intersection + eps) / (denom + eps)
 
+def compute_hd(pred, gt, spacing):
+    metric = HausdorffDistanceMetric(
+        include_background=False,
+        percentile=95,
+        reduction="mean",
+        distance_metric="euclidean",
+    )
+    metric(pred, gt, spacing=tuple(spacing.tolist()))
+    return metric.aggregate().item()
+
+
+def compute_surface_dice(pred, gt, threshold):
+    metric = SurfaceDiceMetric(
+        include_background=False,
+        class_thresholds=[threshold],
+        reduction="mean"
+    )
+    metric(pred, gt)
+    return metric.aggregate().item()
 
 def dice_np(a, b, eps=1e-6):
 
@@ -117,8 +137,18 @@ def ncc_3d(pred, target, eps=1e-8):
 def generalized_energy_distance(preds, gts):
 
     d_sy = np.mean([dice_distance(p, g) for p in preds for g in gts])
-    d_ss = np.mean([dice_distance(p1, p2) for p1 in preds for p2 in preds])
-    d_yy = np.mean([dice_distance(g1, g2) for g1 in gts for g2 in gts])
+    d_ss = np.mean([
+        dice_distance(preds[i], preds[j])
+        for i in range(len(preds))
+        for j in range(len(preds))
+        if i != j
+    ])
+    d_yy = np.mean([
+        dice_distance(gts[i], gts[j])
+        for i in range(len(gts))
+        for j in range(len(gts))
+        if i != j
+    ])
 
     return 2 * d_sy - d_ss - d_yy
 
@@ -142,9 +172,12 @@ def hungarian_matching(preds, gts):
 # -----------------------------
 # MMD
 # -----------------------------
-def maximum_mean_discrepancy(X, Y, sigma=1):
+def maximum_mean_discrepancy(X, Y):
     X_flat = np.array([x.flatten() for x in X])
     Y_flat = np.array([y.flatten() for y in Y])
+
+    dists = cdist(X_flat, Y_flat, 'sqeuclidean')
+    sigma = np.median(dists)
 
     Kxx = rbf_kernel(X_flat, X_flat, sigma)
     Kyy = rbf_kernel(Y_flat, Y_flat, sigma)
@@ -178,12 +211,11 @@ test_loader = get_dataloaders(
 model = ProbabilisticUnet3D(
     input_channels=1,
     num_classes=4,
-    num_filters=[16, 32, 64, 128],
+    num_filters=[32, 64, 128, 192],
     latent_dim=6,
     no_convs_fcomb=4,
-    beta=10.0
+    beta=5.0
 ).to(device)
-
 checkpoint = torch.load(checkpoint_path, map_location=device)
 model.load_state_dict(checkpoint["model_state_dict"])
 
@@ -201,7 +233,9 @@ with torch.no_grad():
 
     for case_idx, batch in enumerate(tqdm(test_loader, desc="Evaluating")):
         images = batch["image"].to(device)
-
+        meta = batch["image"].meta
+        pixdim = meta["pixdim"]
+        spacing = pixdim[0, 1:4].cpu().numpy().astype(np.float32)
         gt_prostate = batch["prostate"].to(device)
         gt_urethra  = batch["urethra"].to(device)
         gt_rectum   = batch["rectum"].to(device)
@@ -257,6 +291,14 @@ with torch.no_grad():
         dice_p = dice_3d(pred_prostate_bin, gt_prostate_bin).item()
         dice_u = dice_3d(pred_urethra_bin,  gt_urethra_bin).item()
         dice_r = dice_3d(pred_rectum_bin,   gt_rectum_bin).item()
+
+        sd_p = compute_surface_dice(pred_prostate_bin, gt_prostate_bin, 2.0)
+        sd_u = compute_surface_dice(pred_urethra_bin, gt_urethra_bin, 1.0)
+        sd_r = compute_surface_dice(pred_rectum_bin, gt_rectum_bin, 3.0)
+
+        hd_p = compute_hd(pred_prostate_bin, gt_prostate_bin, spacing)
+        hd_u = compute_hd(pred_urethra_bin, gt_urethra_bin, spacing)
+        hd_r = compute_hd(pred_rectum_bin, gt_rectum_bin, spacing)
 
         # =====================================================
         # Distribution metrics
@@ -328,6 +370,14 @@ with torch.no_grad():
                 "NCC_prostate": ncc_prob_p,
                 "NCC_urethra": ncc_prob_u,
                 "NCC_rectum": ncc_prob_r,
+
+                "hd_prostate": hd_p,
+                "hd_urethra": hd_u,
+                "hd_rectum": hd_r,
+
+                "surface_dice_prostate": sd_p,
+                "surface_dice_urethra": sd_u,
+                "surface_dice_rectum": sd_r,
             })
 
 
@@ -350,7 +400,9 @@ with open(csv_path,"w",newline="") as f:
             "ged_prostate","ged_urethra","ged_rectum",
             "mmd_prostate","mmd_urethra","mmd_rectum",
             "hm_prostate","hm_urethra","hm_rectum",
-            "NCC_prostate","NCC_urethra","NCC_rectum"
+            "NCC_prostate","NCC_urethra","NCC_rectum",
+            "hd_prostate", "hd_urethra", "hd_rectum",
+            "surface_dice_prostate", "surface_dice_urethra", "surface_dice_rectum",
         ]
     )
 

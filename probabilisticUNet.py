@@ -330,8 +330,10 @@ class ProbabilisticUnet3D(nn.Module):
             {'w': 'orthogonal', 'b': 'normal'}
         ).to(device)
 
-    def forward(self, patch, segm, training=True):
-        if training:
+    def forward(self, patch, segm=None, training=True):
+        # Build the posterior whenever labels are available so validation can
+        # still compute the ELBO under torch.no_grad().
+        if segm is not None:
             self.posterior_latent_space = self.posterior.forward(patch, segm)
         self.prior_latent_space = self.prior.forward(patch)
         self.unet_features = self.unet.forward(patch, False)
@@ -345,9 +347,17 @@ class ProbabilisticUnet3D(nn.Module):
             self.z_prior_sample = z_prior
         return self.fcomb.forward(self.unet_features, z_prior)
 
-    def reconstruct(self, use_posterior_mean=False, calculate_posterior=False, z_posterior=None):
-        if use_posterior_mean:
-            z_posterior = self.posterior_latent_space.loc
+    def reconstruct(
+        self,
+        use_posterior_mean=False,
+        calculate_posterior=False,
+        z_posterior=None,
+        use_prior_mean=False
+    ):
+        if use_prior_mean:
+            z_posterior = self.prior_latent_space.mean
+        elif use_posterior_mean:
+            z_posterior = self.posterior_latent_space.mean
         else:
             if calculate_posterior:
                 z_posterior = self.posterior_latent_space.rsample()
@@ -383,9 +393,9 @@ class ProbabilisticUnet3D(nn.Module):
             z_posterior=z_posterior
         )
 
-        if segm.ndim == 5:  # (B,1,1,H,W) or similar
+        if segm.ndim == 5:
             segm = segm.squeeze(1)
-        if segm.ndim == 4:  # (B,1,H,W)
+        if segm.ndim == 4:
             segm = segm.squeeze(1)
 
         segm = segm.long()

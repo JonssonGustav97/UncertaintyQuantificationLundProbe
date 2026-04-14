@@ -12,13 +12,14 @@ from monai.transforms import (
     ToTensord,
     ResizeD,
     RandFlipd,
-    RandRotate90d, ToDeviced,
+    RandRotate90d, EnsureTyped,
 )
 from monai.transforms import Resize
-from monai.data import Dataset, DataLoader
+from monai.data import DataLoader
 from monai.transforms.transform import Transform, MapTransform
 from monai.data import CacheDataset
-from monai.data import SmartCacheDataset
+
+
 
 
 # --------------------------
@@ -47,7 +48,6 @@ class LoadMeanMaskd(Transform):
                 masks = [nib.load(p).get_fdata() for p in paths]
                 data[key] = np.mean(masks, axis=0)
         return data
-
 
 # --------------------------
 # Dataset builder
@@ -191,7 +191,7 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
         train_transforms = Compose([
             LoadImaged(
                 keys=["image", "prostate", "urethra", "rectum"],
-                dtype=np.float32
+                dtype=np.float32,
             ),
             EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
             ScaleIntensityd(keys=["image"]),
@@ -199,6 +199,7 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
             ResizeD(keys=["prostate", "urethra", "rectum"], spatial_size=(256, 256, 64), mode="nearest"),
             RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=0),
             RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=1),
+            RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=2),
             RandRotate90d(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, max_k=3),
             ConcatItemsd(keys=["prostate", "urethra", "rectum"], name="label", dim=0),
             ToTensord(keys=["image", "label"]),
@@ -208,9 +209,10 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
         val_transforms = Compose([
             LoadImaged(
                 keys=["image", "prostate", "urethra", "rectum"],
-                dtype=np.float32
+                dtype=np.float32,
             ),
             EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
+            EnsureTyped(keys=["image"], track_meta=True),
             ScaleIntensityd(keys=["image"]),
             ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
             ResizeD(keys=["prostate", "urethra", "rectum"], spatial_size=(256, 256, 64), mode="nearest"),
@@ -273,9 +275,12 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
         test_data = all_data["test"]
 
         test_transforms = Compose([
-            LoadImaged(keys=["image"]),
+            LoadImaged(
+                keys=["image"],
+            ),
             StackAnnotations(keys=["prostate", "urethra", "rectum"]),
             EnsureChannelFirstd(keys=["image"]),
+            EnsureTyped(keys=["image"], track_meta=True),
             ScaleIntensityd(keys=["image"]),
             ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
             ResizeAnnotationsd(
