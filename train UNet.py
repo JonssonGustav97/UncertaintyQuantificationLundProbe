@@ -2,8 +2,6 @@
 import os
 import torch
 
-from monai.losses import DiceLoss
-import torch.nn as nn
 from torch.utils.tensorboard import SummaryWriter
 import gc
 from monai.config import print_config
@@ -11,27 +9,49 @@ from monai.transforms import  Activations
 from monai.networks.nets import UNet
 from monai.metrics import DiceMetric
 
-from dataloader import get_dataloaders
+from dataloaderV2 import get_dataloaders
+from losses import DiceCELoss
 verbose = True
 # -------------------------- Configuration -------------------------- //
 
 def convert_labels(labels):
-    labels_single = torch.zeros_like(labels[:, 0:1])
-    labels_single[labels[:, 0:1] > 0] = 1
-    labels_single[labels[:, 1:2] > 0] = 2
-    labels_single[labels[:, 2:3] > 0] = 3
+    prostate = labels[:, 0:1] > 0
+    rectum   = labels[:, 1:2] > 0
+    urethra  = labels[:, 2:3] > 0
+    prostate = prostate & (~urethra)
+
+    labels_single = torch.zeros_like(labels[:, 0:1], dtype=torch.long)
+
+    labels_single[prostate] = 1
+    labels_single[rectum]   = 2
+    labels_single[urethra]  = 3
+
     return labels_single
+
+def compute_dice_from_stats(stats, class_id, eps=1e-6):
+    intersection = stats[class_id]["intersection"]
+    denominator = stats[class_id]["denominator"]
+    return (2.0 * intersection + eps) / (denominator + eps)
+
+def update_dice_stats(stats, pred, target, class_ids):
+    for class_id in class_ids:
+        pred_mask = (pred == class_id)
+        target_mask = (target == class_id)
+        stats[class_id]["intersection"] += (pred_mask & target_mask).sum().item()
+        stats[class_id]["denominator"] += (
+            pred_mask.sum().item() + target_mask.sum().item()
+        )
 
 
 if __name__ == '__main__':
     checkpoint_path = None
     learning_rate = 2e-4
     batch_size = 4
-    num_epochs = 250
+    num_epochs = 500
     save_interval = 5
     verbose = True
     torch.manual_seed(42)
-    num_workers = 4
+    num_workers = 8
 
     if verbose:
         print_config()
@@ -46,7 +66,7 @@ if __name__ == '__main__':
         batch_size=batch_size,
         num_workers=num_workers,
         dataset_type="basePart",
-        min_annotations=2,
+        min_annotations=1,
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -65,18 +85,7 @@ if __name__ == '__main__':
 
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 
-    ce_loss = nn.CrossEntropyLoss(weight=torch.tensor([0.1,1,1,1]).to(device))
-    dice_loss = DiceLoss(to_onehot_y=True, softmax=True)
-
-
-    def combined_loss(logits, labels):
-        labels_ce = labels.squeeze(1).long()
-        labels_dice = labels.long()
-
-        ce = ce_loss(logits, labels_ce)
-        dice = dice_loss(logits, labels_dice)
-
-        return 0.5 * ce + 0.5 * dice
+    criterion = DiceCELoss(dice_weight=1.0, bce_weight=1.0)
 
     if checkpoint_path:
         print(f"Loading checkpoint from {checkpoint_path}")
@@ -93,10 +102,15 @@ if __name__ == '__main__':
     model.train()
 
     writer = SummaryWriter(log_dir=checkpoint_dir)
-    dice_metric = DiceMetric(include_background=False, reduction="mean")
+    class_names = {
+        1: "prostate",
+        2: "urethra",
+        3: "rectum",
+    }
     softmax_activation = Activations(softmax=True, dim=1)
 
     for epoch in range(start_epoch, num_epochs):
+        model.train()
         epoch_loss = 0
         scaler = torch.cuda.amp.GradScaler()
 
@@ -109,7 +123,7 @@ if __name__ == '__main__':
 
             with torch.cuda.amp.autocast():
                 outputs = model(inputs)
-                loss = combined_loss(outputs, labels_single)
+                _, _, loss = criterion(outputs, labels_single)
 
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -119,29 +133,47 @@ if __name__ == '__main__':
 
 
         val_loss = 0
+
+        dice_stats = {
+            class_id: {"intersection": 0.0, "denominator": 0.0}
+            for class_id in class_names
+        }
+        model.eval()
         with torch.no_grad():
-            dice_metric.reset()
             for val_data in val_loader:
                 inputs_val = val_data["image"].to(device)
                 labels_val = val_data["label"].to(device)
                 labels_val = labels_val.long()
                 outputs_val = model(inputs_val)
                 labels_val_single = convert_labels(labels_val)
-                loss_val_batch = combined_loss(outputs_val, labels_val_single)
+                _, _, loss_val_batch = criterion(outputs_val, labels_val_single)
 
                 val_loss += loss_val_batch.item()
 
                 probabilities = torch.softmax(outputs_val, dim=1)
-                preds = torch.argmax(outputs, dim=1, keepdim=True)
-                dice_metric(preds, labels_val_single)
-
-            final_dice = dice_metric.aggregate().item()
+                preds = torch.argmax(outputs_val, dim=1, keepdim=True)
+                update_dice_stats(dice_stats, preds, labels_val_single, class_names.keys())
+        dice_per_class = {
+            class_id: compute_dice_from_stats(dice_stats, class_id)
+            for class_id in class_names
+        }
 
         print(
-            f"Epoch {epoch + 1}/{num_epochs}, Train Loss: {epoch_loss / len(train_loader)}, Val Loss:{val_loss / len(val_loader)} ")
-        print(f"Validation dice = {final_dice}")
+            f"Epoch {epoch + 1}/{num_epochs}, "
+            f"Train Loss: {epoch_loss / len(train_loader):.4f}, "
+            f"Val Loss: {val_loss / len(val_loader):.4f}"
+        )
+
+        print(
+            f"Dice | "
+            f"Prostate: {dice_per_class[1]:.4f}, "
+            f"Urethra: {dice_per_class[2]:.4f}, "
+            f"Rectum: {dice_per_class[3]:.4f}"
+        )
+
         writer.add_scalar('Loss/train', epoch_loss / len(train_loader), epoch)
         writer.add_scalar('Loss/validate', val_loss / len(val_loader), epoch)
+
 
         if epoch % save_interval == 0:
             torch.save({

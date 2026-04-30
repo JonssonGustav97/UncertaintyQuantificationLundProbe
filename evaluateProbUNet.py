@@ -11,12 +11,13 @@ from scipy.optimize import linear_sum_assignment
 #from dataloader import get_dataloaders
 from ValDataloader import get_dataloaders
 from probabilisticUNet import ProbabilisticUnet3D
+import matplotlib.pyplot as plt
 
 
 # -----------------------------
 # Settings
 # -----------------------------
-checkpoint_path = "checkpoints\working/probunet3d_epoch_500.pth"
+checkpoint_path = r"C:\Users\Gustav\PycharmProjects\PythonProject\checkpoints\lr0.0001_beta10.0_latent8\best_model.pth"
 root_dir = r"F:/dataset/LundProbe/lund-probe"
 
 num_samples = 8
@@ -110,6 +111,56 @@ def calibration_scores(probs, targets, n_bins=15):
 
     return ece.item(), ace.item()
 
+def reliability_bins(probs, targets, n_bins=15):
+
+    probs = probs.reshape(-1)
+    targets = targets.reshape(-1).float()
+
+    bins = torch.linspace(0, 1, n_bins + 1)
+
+    xs = []
+    ys = []
+
+    for i in range(n_bins):
+
+        mask = (probs >= bins[i]) & (probs < bins[i+1])
+
+        if mask.sum() > 0:
+            conf = probs[mask].mean().item()
+            acc = targets[mask].mean().item()
+
+            xs.append(conf)
+            ys.append(acc)
+
+    return xs, ys
+
+def plot_global_reliability(p_stats, u_stats, r_stats, save_path):
+
+    plt.figure(figsize=(8,8))
+
+    plt.plot([0,1], [0,1], '--', color='black', linewidth=2,
+             label='Perfect Calibration')
+
+    plt.plot(p_stats[0], p_stats[1], marker='o',
+             linewidth=2, label='Prostate')
+
+    plt.plot(u_stats[0], u_stats[1], marker='s',
+             linewidth=2, label='Urethra')
+
+    plt.plot(r_stats[0], r_stats[1], marker='^',
+             linewidth=2, label='Rectum')
+
+    plt.xlabel("Mean Predicted Probability")
+    plt.ylabel("Observed Frequency")
+    plt.title("Global Reliability Diagram")
+    plt.xlim(0,1)
+    plt.ylim(0,1)
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+
 def ncc_3d(pred, target, eps=1e-8):
 
     """
@@ -194,6 +245,101 @@ def maximum_mean_discrepancy(X, Y):
 
     return mmd
 
+def entropy_map(prob_map, eps=1e-8):
+    """
+    Works for single-channel probability maps.
+    prob_map: (H,W,D) or (1,H,W,D)
+    """
+    if prob_map.dim() == 4:
+        prob_map = prob_map.squeeze(0)
+
+    entropy = -(
+        prob_map * torch.log(prob_map + eps) +
+        (1 - prob_map) * torch.log(1 - prob_map + eps)
+    )
+
+    return entropy
+
+def plot_case_results(
+    image,
+    gt_mask,
+    pred_mask,
+    organ_name,
+    case_name,
+    save_dir,
+):
+    """
+    image    : (H,W,D)
+    gt_mask  : (H,W,D)
+    pred_mask: (H,W,D)
+    """
+
+    os.makedirs(save_dir, exist_ok=True)
+    fg = np.where(gt_mask > 0)
+
+    if len(fg[2]) > 0:
+        z = int(np.median(fg[2]))
+    else:
+        z = image.shape[2] // 2
+
+    img_slice  = image[:, :, z]
+    gt_slice   = gt_mask[:, :, z]
+    pred_slice = pred_mask[:, :, z]
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6))
+
+    axes[0].imshow(img_slice, cmap="gray")
+    axes[0].imshow(gt_slice, cmap="Reds", alpha=0.45)
+    axes[0].set_title(f"{organ_name}: GT")
+    axes[0].axis("off")
+
+    axes[1].imshow(img_slice, cmap="gray")
+    axes[1].imshow(pred_slice, cmap="Blues", alpha=0.45)
+    axes[1].set_title(f"{organ_name}: Mean Prediction")
+    axes[1].axis("off")
+
+    plt.tight_layout()
+
+    save_path = os.path.join(save_dir, f"{case_name}_{organ_name}.png")
+    plt.savefig(save_path, dpi=200, bbox_inches="tight")
+    plt.close()
+
+
+def plot_entropy_results(
+    image,
+    pred_entropy,
+    gt_entropy,
+    case_name,
+    organ_name,
+    save_dir,
+):
+    os.makedirs(save_dir, exist_ok=True)
+
+    z = image.shape[2] // 2
+
+    img_slice = image[:, :, z]
+    pred_slice = pred_entropy[:, :, z]
+    gt_slice = gt_entropy[:, :, z]
+
+    fig, axes = plt.subplots(1, 2, figsize=(12,6))
+
+    axes[0].imshow(img_slice, cmap="gray")
+    im1 = axes[0].imshow(pred_slice, cmap="hot", alpha=0.65)
+    axes[0].set_title("ProbUNet Entropy")
+    axes[0].axis("off")
+
+    axes[1].imshow(img_slice, cmap="gray")
+    im2 = axes[1].imshow(gt_slice, cmap="hot", alpha=0.65)
+    axes[1].set_title("GT Entropy")
+    axes[1].axis("off")
+
+    plt.tight_layout()
+    plt.savefig(
+        os.path.join(save_dir, f"{case_name}_{organ_name}_entropy.png"),
+        dpi=200,
+        bbox_inches="tight"
+    )
+    plt.close()
 
 # -----------------------------
 # Load data
@@ -211,11 +357,12 @@ test_loader = get_dataloaders(
 model = ProbabilisticUnet3D(
     input_channels=1,
     num_classes=4,
-    num_filters=[32, 64, 128, 192],
-    latent_dim=6,
-    no_convs_fcomb=4,
-    beta=5.0
+    num_filters=[16, 32, 64, 128],
+    latent_dim=8,
+    no_convs_fcomb=12,
+    beta=10.0
 ).to(device)
+
 checkpoint = torch.load(checkpoint_path, map_location=device)
 model.load_state_dict(checkpoint["model_state_dict"])
 
@@ -228,6 +375,14 @@ print("Loaded checkpoint:", checkpoint_path)
 # Evaluation
 # -----------------------------
 all_results = []
+all_probs_p = []
+all_targets_p = []
+
+all_probs_u = []
+all_targets_u = []
+
+all_probs_r = []
+all_targets_r = []
 
 with torch.no_grad():
 
@@ -238,6 +393,7 @@ with torch.no_grad():
         spacing = pixdim[0, 1:4].cpu().numpy().astype(np.float32)
         gt_prostate = batch["prostate"].to(device)
         gt_urethra  = batch["urethra"].to(device)
+        gt_prostate = gt_prostate - gt_urethra
         gt_rectum   = batch["rectum"].to(device)
 
         B = images.shape[0]
@@ -269,6 +425,21 @@ with torch.no_grad():
         gt_urethra_mean  = gt_urethra.mean(dim=1)
         gt_rectum_mean   = gt_rectum.mean(dim=1)
 
+        entropy_gt = entropy_map(gt_prostate_mean) / np.log(2)
+        entropy_pred_prostate = entropy_map(pred_prostate)/ np.log(2)
+        entropy_pred_rectum = entropy_map(pred_rectum)/ np.log(2)
+        entropy_pred_urethra = entropy_map(pred_urethra)/ np.log(2)
+
+
+        all_probs_p.append(pred_prostate.detach().cpu())
+        all_targets_p.append(gt_prostate_mean.detach().cpu())
+
+        all_probs_u.append(pred_urethra.detach().cpu())
+        all_targets_u.append(gt_urethra_mean.detach().cpu())
+
+        all_probs_r.append(pred_rectum.detach().cpu())
+        all_targets_r.append(gt_rectum_mean.detach().cpu())
+
         ece_p, ace_p = calibration_scores(pred_prostate, gt_prostate_mean)
         ece_u, ace_u = calibration_scores(pred_urethra, gt_urethra_mean)
         ece_r, ace_r = calibration_scores(pred_rectum,  gt_rectum_mean)
@@ -287,6 +458,69 @@ with torch.no_grad():
         gt_prostate_bin = (gt_prostate_mean > threshold).float()
         gt_urethra_bin  = (gt_urethra_mean  > threshold).float()
         gt_rectum_bin   = (gt_rectum_mean   > threshold).float()
+
+        for b in range(B):
+
+            case_name = f"case_{case_idx}_batch_{b}"
+
+            img_np = images[b, 0].cpu().numpy()
+
+            # prostate
+            plot_case_results(
+                img_np,
+                gt_prostate_bin[b, 0].cpu().numpy(),
+                pred_prostate_bin[b, 0].cpu().numpy(),
+                "prostate",
+                case_name,
+                os.path.join(out_dir, "plots")
+            )
+
+            # urethra
+            plot_case_results(
+                img_np,
+                gt_urethra_bin[b, 0].cpu().numpy(),
+                pred_urethra_bin[b, 0].cpu().numpy(),
+                "urethra",
+                case_name,
+                os.path.join(out_dir, "plots")
+            )
+
+            # rectum
+            plot_case_results(
+                img_np,
+                gt_rectum_bin[b, 0].cpu().numpy(),
+                pred_rectum_bin[b, 0].cpu().numpy(),
+                "rectum",
+                case_name,
+                os.path.join(out_dir, "plots")
+            )
+
+            plot_entropy_results(
+                img_np,
+                entropy_pred_prostate[b, 0].cpu().numpy(),
+                entropy_gt[b, 0].cpu().numpy(),
+                case_name,
+                "prostate",
+                os.path.join(out_dir, "entropy_plots")
+            )
+
+            plot_entropy_results(
+                img_np,
+                entropy_pred_urethra[b, 0].cpu().numpy(),
+                entropy_map(gt_urethra_mean[b, 0]).cpu().numpy() / np.log(2),
+                case_name,
+                "urethra",
+                os.path.join(out_dir, "entropy_plots")
+            )
+
+            plot_entropy_results(
+                img_np,
+                entropy_pred_rectum[b, 0].cpu().numpy(),
+                entropy_map(gt_rectum_mean[b, 0]).cpu().numpy() / np.log(2),
+                case_name,
+                "rectum",
+                os.path.join(out_dir, "entropy_plots")
+            )
 
         dice_p = dice_3d(pred_prostate_bin, gt_prostate_bin).item()
         dice_u = dice_3d(pred_urethra_bin,  gt_urethra_bin).item()
@@ -408,6 +642,28 @@ with open(csv_path,"w",newline="") as f:
 
     writer.writeheader()
     writer.writerows(all_results)
+
+all_probs_p = torch.cat(all_probs_p, dim=0)
+all_targets_p = torch.cat(all_targets_p, dim=0)
+
+all_probs_u = torch.cat(all_probs_u, dim=0)
+all_targets_u = torch.cat(all_targets_u, dim=0)
+
+all_probs_r = torch.cat(all_probs_r, dim=0)
+all_targets_r = torch.cat(all_targets_r, dim=0)
+
+stats_p = reliability_bins(all_probs_p, all_targets_p)
+stats_u = reliability_bins(all_probs_u, all_targets_u)
+stats_r = reliability_bins(all_probs_r, all_targets_r)
+
+plot_global_reliability(
+    stats_p,
+    stats_u,
+    stats_r,
+    os.path.join(out_dir, "global_reliability.png")
+)
+
+print("Saved global reliability diagram.")
 
 
 # -----------------------------

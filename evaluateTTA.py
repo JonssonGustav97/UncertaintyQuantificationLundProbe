@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt
 # -----------------------------
 # Config
 # -----------------------------
-checkpoint_path = r"C:\Users\Gustav\PycharmProjects\PythonProject\checkpoints_Unet\unet_model.pth"
+checkpoint_path = r"C:\Users\Gustav\PycharmProjects\PythonProject\checkpoints_Unet\Unet2\unet_model.pth"
 root_dir = r"F:\dataset\LundProbe\lund-probe"
 batch_size = 1
 threshold = 0.5
@@ -119,6 +119,91 @@ def calibration_scores(probs, targets, n_bins=15):
         ace = ace / valid_bins
 
     return ece.item(), ace.item()
+
+def reliability_bins(probs, targets, n_bins=15):
+    """
+    probs   : torch tensor (B,1,H,W,D)
+    targets : torch tensor (B,1,H,W,D) or (B,H,W,D)
+    """
+
+    if targets.dim() == 4:
+        targets = targets.unsqueeze(1)
+
+    probs = probs.reshape(-1).cpu()
+    targets = targets.reshape(-1).float().cpu()
+
+    bins = torch.linspace(0, 1, n_bins + 1)
+
+    xs = []
+    ys = []
+
+    for i in range(n_bins):
+        if i == n_bins - 1:
+            mask = (probs >= bins[i]) & (probs <= bins[i+1])
+        else:
+            mask = (probs >= bins[i]) & (probs < bins[i+1])
+
+        if mask.sum() > 0:
+            conf = probs[mask].mean().item()
+            acc = targets[mask].mean().item()
+
+            xs.append(conf)
+            ys.append(acc)
+
+    return xs, ys
+
+
+def plot_global_reliability(stats_p, stats_u, stats_r, save_path):
+
+    plt.figure(figsize=(8, 8))
+
+    # perfect calibration
+    plt.plot(
+        [0, 1],
+        [0, 1],
+        "--",
+        color="black",
+        linewidth=2,
+        label="Perfect Calibration"
+    )
+
+    # prostate
+    plt.plot(
+        stats_p[0],
+        stats_p[1],
+        marker="o",
+        linewidth=2,
+        label="Prostate"
+    )
+
+    # urethra
+    plt.plot(
+        stats_u[0],
+        stats_u[1],
+        marker="s",
+        linewidth=2,
+        label="Urethra"
+    )
+
+    # rectum
+    plt.plot(
+        stats_r[0],
+        stats_r[1],
+        marker="^",
+        linewidth=2,
+        label="Rectum"
+    )
+
+    plt.xlabel("Mean Predicted Probability")
+    plt.ylabel("Observed Frequency")
+    plt.title("Global Reliability Diagram")
+    plt.xlim(0, 1)
+    plt.ylim(0, 1)
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    plt.close()
 
 def ncc_3d(pred, target, eps=1e-8):
 
@@ -261,6 +346,16 @@ test_loader = get_dataloaders(
 
 dice_metric = DiceMetric(include_background=False, reduction="mean")
 
+os.makedirs(out_dir, exist_ok=True)
+
+all_probs_p = []
+all_targets_p = []
+
+all_probs_u = []
+all_targets_u = []
+
+all_probs_r = []
+all_targets_r = []
 all_results = []
 
 
@@ -271,6 +366,7 @@ for case_idx, batch_data in enumerate(tqdm(test_loader, desc="Evaluating")):
     spacing = pixdim[0, 1:4].cpu().numpy().astype(np.float32)
     gt_prostate = batch_data["prostate"].to(device)
     gt_urethra = batch_data["urethra"].to(device)
+    gt_prostate = gt_prostate - gt_urethra
     gt_rectum = batch_data["rectum"].to(device)
     input_tensor = inputs.clone()
     B = inputs.shape[0]
@@ -288,6 +384,15 @@ for case_idx, batch_data in enumerate(tqdm(test_loader, desc="Evaluating")):
     gt_prostate_mean = gt_prostate.mean(dim=1, keepdim=False)
     gt_urethra_mean = gt_urethra.mean(dim=1, keepdim=False)
     gt_rectum_mean = gt_rectum.mean(dim=1, keepdim=False)
+
+    all_probs_p.append(pred_prostate.detach().cpu())
+    all_targets_p.append(gt_prostate_mean.detach().cpu())
+
+    all_probs_u.append(pred_urethra.detach().cpu())
+    all_targets_u.append(gt_urethra_mean.detach().cpu())
+
+    all_probs_r.append(pred_rectum.detach().cpu())
+    all_targets_r.append(gt_rectum_mean.detach().cpu())
 
     ece_p, ace_p = calibration_scores(pred_prostate, gt_prostate_mean)
     ece_u, ace_u = calibration_scores(pred_urethra, gt_urethra_mean)
@@ -428,6 +533,28 @@ with open(csv_path,"w",newline="") as f:
     writer.writeheader()
     writer.writerows(all_results)
 
+all_probs_p = torch.cat(all_probs_p, dim=0)
+all_targets_p = torch.cat(all_targets_p, dim=0)
+
+all_probs_u = torch.cat(all_probs_u, dim=0)
+all_targets_u = torch.cat(all_targets_u, dim=0)
+
+all_probs_r = torch.cat(all_probs_r, dim=0)
+all_targets_r = torch.cat(all_targets_r, dim=0)
+
+stats_p = reliability_bins(all_probs_p, all_targets_p, n_bins=15)
+stats_u = reliability_bins(all_probs_u, all_targets_u, n_bins=15)
+stats_r = reliability_bins(all_probs_r, all_targets_r, n_bins=15)
+
+plot_global_reliability(
+    stats_p,
+    stats_u,
+    stats_r,
+    os.path.join(out_dir, "global_reliability.png")
+)
+
+print("Saved reliability diagram:",
+      os.path.join(out_dir, "global_reliability.png"))
 
 # -----------------------------
 # Print summary

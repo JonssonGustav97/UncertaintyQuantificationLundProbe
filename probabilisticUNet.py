@@ -5,9 +5,9 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from monai.losses import DiceLoss
 from torch.distributions import Normal, Independent, kl
 import numpy as np
+from losses import DiceCELoss
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
@@ -308,11 +308,7 @@ class ProbabilisticUnet3D(nn.Module):
         self.no_convs_fcomb = no_convs_fcomb
         self.initializers = {'w': 'he_normal', 'b': 'normal'}
         self.beta = beta
-        self.dice_loss_fn = DiceLoss(
-            include_background=True,
-            to_onehot_y=True,
-            softmax=True
-        )
+        self.reconstruction_loss_fn = DiceCELoss(dice_weight=1.0, bce_weight=1.0)
 
         self.unet = Unet3D(self.input_channels, self.num_classes, self.num_filters, self.initializers,
                            apply_last_layer=False, padding=True).to(device)
@@ -375,8 +371,6 @@ class ProbabilisticUnet3D(nn.Module):
         return kl_div
 
     def elbo(self, segm, analytic_kl=True, reconstruct_posterior_mean=False):
-        criterion = nn.CrossEntropyLoss()
-
         z_posterior = self.posterior_latent_space.rsample()
 
         self.kl = torch.mean(
@@ -395,17 +389,10 @@ class ProbabilisticUnet3D(nn.Module):
 
         if segm.ndim == 5:
             segm = segm.squeeze(1)
-        if segm.ndim == 4:
-            segm = segm.squeeze(1)
-
-        segm = segm.long()
-
-        ce_loss = criterion(input=self.reconstruction, target=segm)
-        dice_loss = self.dice_loss_fn(self.reconstruction, segm.unsqueeze(1))
-
-        lambda_dice = 0.2
-
-        self.reconstruction_loss = (1-lambda_dice)*ce_loss + lambda_dice * dice_loss
+        self.ce_loss, self.dice_loss, self.reconstruction_loss = self.reconstruction_loss_fn(
+            self.reconstruction,
+            segm
+        )
 
         loss = self.reconstruction_loss + self.beta * self.kl
 
