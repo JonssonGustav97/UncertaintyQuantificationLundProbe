@@ -57,7 +57,7 @@ def append_metrics_row(metrics_path, row, fieldnames):
 if __name__ == "__main__":
 
     # -------------------------------------------------
-    # Arguments (for weekend hyperparameter sweeps)
+    # Arguments
     # -------------------------------------------------
     parser = argparse.ArgumentParser()
 
