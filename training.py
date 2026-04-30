@@ -5,6 +5,7 @@ import json
 import torch
 import torch.optim as optim
 from tqdm import tqdm
+from torch.utils.tensorboard import SummaryWriter
 from dataloaderV2 import get_dataloaders
 from probabilisticUNet import ProbabilisticUnet3D
 
@@ -68,6 +69,7 @@ if __name__ == "__main__":
     parser.add_argument("--patience", type=int, default=30)
     parser.add_argument("--run_id", type=str, default=None)
     parser.add_argument("--metrics_dir", type=str, default=None)
+    parser.add_argument("--tensorboard_dir", type=str, default=None)
 
     args = parser.parse_args()
 
@@ -97,6 +99,10 @@ if __name__ == "__main__":
 
     metrics_path = os.path.join(metrics_dir, f"{exp_name}_metrics.csv")
     best_metrics_path = os.path.join(metrics_dir, f"{exp_name}_best_metrics.json")
+
+    tensorboard_dir = args.tensorboard_dir or os.path.join(checkpoint_dir, "tensorboard")
+    os.makedirs(tensorboard_dir, exist_ok=True)
+    writer = SummaryWriter(log_dir=tensorboard_dir)
 
     metrics_fieldnames = [
         "run_id",
@@ -166,194 +172,202 @@ if __name__ == "__main__":
     # -------------------------------------------------
     # Training loop
     # -------------------------------------------------
-    for epoch in range(num_epochs):
+    try:
+        for epoch in range(num_epochs):
 
-        # ---------------- TRAIN ----------------
-        model.train()
-        train_loss = 0.0
+            # ---------------- TRAIN ----------------
+            model.train()
+            train_loss = 0.0
 
-        pbar = tqdm(
-            train_loader,
-            desc=f"Epoch {epoch+1}/{num_epochs} [Train]"
-        )
-
-        for batch in pbar:
-            images = batch["image"].to(device, non_blocking=True)
-            labels = batch["label"].to(device, non_blocking=True)
-
-            labels_single = convert_labels(labels)
-
-            optimizer.zero_grad(set_to_none=True)
-
-            if scaler:
-                with torch.amp.autocast("cuda"):
-                    model.forward(images, labels_single, training=True)
-                    loss = model.elbo(labels_single, analytic_kl=True)
-
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(),
-                    grad_clip_max_norm
-                )
-                scaler.step(optimizer)
-                scaler.update()
-
-            else:
-                model.forward(images, labels_single, training=True)
-                loss = model.elbo(labels_single, analytic_kl=True)
-
-                loss.backward()
-
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(),
-                    grad_clip_max_norm
-                )
-
-                optimizer.step()
-
-            train_loss += loss.item() * images.size(0)
-
-            pbar.set_postfix({
-                "loss": f"{loss.item():.4f}",
-                "ce": f"{model.ce_loss.item():.4f}",
-                "dice": f"{model.dice_loss.item():.4f}",
-                "kl": f"{model.kl.item():.4f}",
-            })
-
-        train_loss /= len(train_loader.dataset)
-        scheduler.step()
-
-        # ---------------- VALIDATION ----------------
-        model.eval()
-        val_loss = 0.0
-
-        dice_stats = {
-            class_id: {"intersection": 0.0, "denominator": 0.0}
-            for class_id in class_names
-        }
-
-        with torch.no_grad():
-
-            pbar_val = tqdm(
-                val_loader,
-                desc=f"Epoch {epoch+1}/{num_epochs} [Val]"
+            pbar = tqdm(
+                train_loader,
+                desc=f"Epoch {epoch+1}/{num_epochs} [Train]"
             )
 
-            for batch in pbar_val:
+            for batch in pbar:
                 images = batch["image"].to(device, non_blocking=True)
                 labels = batch["label"].to(device, non_blocking=True)
 
                 labels_single = convert_labels(labels)
 
-                model.forward(images, labels_single, training=False)
-                loss = model.elbo(labels_single, analytic_kl=True)
-                logits = model.reconstruct(use_prior_mean=True)
+                optimizer.zero_grad(set_to_none=True)
 
-                val_loss += loss.item() * images.size(0)
+                if scaler:
+                    with torch.amp.autocast("cuda"):
+                        model.forward(images, labels_single, training=True)
+                        loss = model.elbo(labels_single, analytic_kl=True)
 
-                pred = torch.argmax(logits, dim=1, keepdim=True)
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(),
+                        grad_clip_max_norm
+                    )
+                    scaler.step(optimizer)
+                    scaler.update()
 
-                update_dice_stats(
-                    dice_stats,
-                    pred,
-                    labels_single,
-                    class_names.keys()
-                )
+                else:
+                    model.forward(images, labels_single, training=True)
+                    loss = model.elbo(labels_single, analytic_kl=True)
 
-                pbar_val.set_postfix({
+                    loss.backward()
+
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(),
+                        grad_clip_max_norm
+                    )
+
+                    optimizer.step()
+
+                train_loss += loss.item() * images.size(0)
+
+                pbar.set_postfix({
                     "loss": f"{loss.item():.4f}",
                     "ce": f"{model.ce_loss.item():.4f}",
                     "dice": f"{model.dice_loss.item():.4f}",
                     "kl": f"{model.kl.item():.4f}",
                 })
 
-        val_loss /= len(val_loader.dataset)
+            train_loss /= len(train_loader.dataset)
+            scheduler.step()
 
-        dice_per_class = {
-            cid: compute_dice_from_stats(dice_stats, cid)
-            for cid in class_names
-        }
+            # ---------------- VALIDATION ----------------
+            model.eval()
+            val_loss = 0.0
 
-        metrics_row = {
-            "run_id": run_id or exp_name,
-            "experiment": exp_name,
-            "epoch": epoch + 1,
-            "lr": learning_rate,
-            "beta": beta,
-            "latent": latent_dim,
-            "train_loss": train_loss,
-            "val_loss": val_loss,
-            "dice_prostate": dice_per_class[1],
-            "dice_rectum": dice_per_class[2],
-            "dice_urethra": dice_per_class[3],
-            "is_best": False,
-        }
+            dice_stats = {
+                class_id: {"intersection": 0.0, "denominator": 0.0}
+                for class_id in class_names
+            }
 
-        print(
-            f"Epoch {epoch+1} | "
-            f"Train {train_loss:.4f} | "
-            f"Val {val_loss:.4f} | "
-            f"Dice P/R/U: "
-            f"{dice_per_class[1]:.4f} / "
-            f"{dice_per_class[2]:.4f} / "
-            f"{dice_per_class[3]:.4f}"
-        )
+            with torch.no_grad():
 
-        # -------------------------------------------------
-        # Save best model
-        # -------------------------------------------------
-        if val_loss < best_val_loss:
+                pbar_val = tqdm(
+                    val_loader,
+                    desc=f"Epoch {epoch+1}/{num_epochs} [Val]"
+                )
 
-            best_val_loss = val_loss
-            epochs_without_improve = 0
-            metrics_row["is_best"] = True
+                for batch in pbar_val:
+                    images = batch["image"].to(device, non_blocking=True)
+                    labels = batch["label"].to(device, non_blocking=True)
 
-            best_path = os.path.join(checkpoint_dir, "best_model.pth")
+                    labels_single = convert_labels(labels)
 
-            torch.save({
+                    model.forward(images, labels_single, training=False)
+                    loss = model.elbo(labels_single, analytic_kl=True)
+                    logits = model.reconstruct(use_prior_mean=True)
+
+                    val_loss += loss.item() * images.size(0)
+
+                    pred = torch.argmax(logits, dim=1, keepdim=True)
+
+                    update_dice_stats(
+                        dice_stats,
+                        pred,
+                        labels_single,
+                        class_names.keys()
+                    )
+
+                    pbar_val.set_postfix({
+                        "loss": f"{loss.item():.4f}",
+                        "ce": f"{model.ce_loss.item():.4f}",
+                        "dice": f"{model.dice_loss.item():.4f}",
+                        "kl": f"{model.kl.item():.4f}",
+                    })
+
+            val_loss /= len(val_loader.dataset)
+
+            writer.add_scalar("Loss/train", train_loss, epoch)
+            writer.add_scalar("Loss/validate", val_loss, epoch)
+            writer.flush()
+
+            dice_per_class = {
+                cid: compute_dice_from_stats(dice_stats, cid)
+                for cid in class_names
+            }
+
+            metrics_row = {
+                "run_id": run_id or exp_name,
+                "experiment": exp_name,
                 "epoch": epoch + 1,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
+                "lr": learning_rate,
+                "beta": beta,
+                "latent": latent_dim,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
-            }, best_path)
+                "dice_prostate": dice_per_class[1],
+                "dice_rectum": dice_per_class[2],
+                "dice_urethra": dice_per_class[3],
+                "is_best": False,
+            }
 
-            with open(best_metrics_path, "w") as f:
-                json.dump(metrics_row, f, indent=2)
-
-            print("New best model saved.")
-
-        else:
-            epochs_without_improve += 1
             print(
-                f"No improvement for "
-                f"{epochs_without_improve}/{patience} epochs"
+                f"Epoch {epoch+1} | "
+                f"Train {train_loss:.4f} | "
+                f"Val {val_loss:.4f} | "
+                f"Dice P/R/U: "
+                f"{dice_per_class[1]:.4f} / "
+                f"{dice_per_class[2]:.4f} / "
+                f"{dice_per_class[3]:.4f}"
             )
 
-        append_metrics_row(metrics_path, metrics_row, metrics_fieldnames)
+            # -------------------------------------------------
+            # Save best model
+            # -------------------------------------------------
+            if val_loss < best_val_loss:
 
-        # -------------------------------------------------
-        # Regular checkpoint every 5 epochs
-        # -------------------------------------------------
-        if (epoch + 1) % 5 == 0:
+                best_val_loss = val_loss
+                epochs_without_improve = 0
+                metrics_row["is_best"] = True
 
-            checkpoint_path = os.path.join(
-                checkpoint_dir,
-                f"epoch_{epoch+1}.pth"
-            )
+                best_path = os.path.join(checkpoint_dir, "best_model.pth")
 
-            torch.save({
-                "epoch": epoch + 1,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "train_loss": train_loss,
-                "val_loss": val_loss,
-            }, checkpoint_path)
+                torch.save({
+                    "epoch": epoch + 1,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "train_loss": train_loss,
+                    "val_loss": val_loss,
+                }, best_path)
 
-        # -------------------------------------------------
-        # Early stopping
-        # -------------------------------------------------
-        if epochs_without_improve >= patience:
-            print("Early stopping triggered.")
-            break
+                with open(best_metrics_path, "w") as f:
+                    json.dump(metrics_row, f, indent=2)
+
+                print("New best model saved.")
+
+            else:
+                epochs_without_improve += 1
+                print(
+                    f"No improvement for "
+                    f"{epochs_without_improve}/{patience} epochs"
+                )
+
+            append_metrics_row(metrics_path, metrics_row, metrics_fieldnames)
+
+            # -------------------------------------------------
+            # Regular checkpoint every 5 epochs
+            # -------------------------------------------------
+            if (epoch + 1) % 5 == 0:
+
+                checkpoint_path = os.path.join(
+                    checkpoint_dir,
+                    f"epoch_{epoch+1}.pth"
+                )
+
+                torch.save({
+                    "epoch": epoch + 1,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "train_loss": train_loss,
+                    "val_loss": val_loss,
+                }, checkpoint_path)
+
+            # -------------------------------------------------
+            # Early stopping
+            # -------------------------------------------------
+            if epochs_without_improve >= patience:
+                print("Early stopping triggered.")
+                break
+
+    finally:
+        writer.close()
