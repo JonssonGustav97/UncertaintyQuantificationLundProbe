@@ -26,3 +26,7 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+
+*.zip
+*.gz
+*.txt
