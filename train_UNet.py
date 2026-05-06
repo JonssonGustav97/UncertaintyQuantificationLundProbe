@@ -5,45 +5,49 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 import gc
 from monai.config import print_config
-from monai.transforms import  Activations
+from monai.transforms import Activations
 from monai.networks.nets import UNet
 from monai.metrics import DiceMetric
 
 from dataloaderV2 import get_dataloaders
 from losses import DiceCELoss
+
 verbose = True
 # -------------------------- Configuration -------------------------- //
 
+
 def convert_labels(labels):
     prostate = labels[:, 0:1] > 0
-    rectum   = labels[:, 1:2] > 0
-    urethra  = labels[:, 2:3] > 0
+    rectum = labels[:, 1:2] > 0
+    urethra = labels[:, 2:3] > 0
     prostate = prostate & (~urethra)
 
     labels_single = torch.zeros_like(labels[:, 0:1], dtype=torch.long)
 
     labels_single[prostate] = 1
-    labels_single[rectum]   = 2
-    labels_single[urethra]  = 3
+    labels_single[rectum] = 2
+    labels_single[urethra] = 3
 
     return labels_single
+
 
 def compute_dice_from_stats(stats, class_id, eps=1e-6):
     intersection = stats[class_id]["intersection"]
     denominator = stats[class_id]["denominator"]
     return (2.0 * intersection + eps) / (denominator + eps)
 
+
 def update_dice_stats(stats, pred, target, class_ids):
     for class_id in class_ids:
-        pred_mask = (pred == class_id)
-        target_mask = (target == class_id)
+        pred_mask = pred == class_id
+        target_mask = target == class_id
         stats[class_id]["intersection"] += (pred_mask & target_mask).sum().item()
         stats[class_id]["denominator"] += (
             pred_mask.sum().item() + target_mask.sum().item()
         )
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     checkpoint_path = None
     learning_rate = 2e-4
     batch_size = 4
@@ -59,7 +63,8 @@ if __name__ == '__main__':
     checkpoint_dir = "checkpoints_Unet"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    root_dir = r"F:\dataset\LundProbe\lund-probe"
+    # root_dir = r"F:\dataset\LundProbe\lund-probe"
+    root_dir = "datatbase/LUNDPROBE_TEST"
 
     train_loader, val_loader = get_dataloaders(
         root_dir=root_dir,
@@ -91,10 +96,10 @@ if __name__ == '__main__':
         print(f"Loading checkpoint from {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path)
 
-        model.load_state_dict(checkpoint['model_state_dict'])
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        model.load_state_dict(checkpoint["model_state_dict"])
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 
-        start_epoch = checkpoint['epoch'] + 1
+        start_epoch = checkpoint["epoch"] + 1
         print(f"Resuming training from epoch {start_epoch}")
     else:
         start_epoch = 0
@@ -131,7 +136,6 @@ if __name__ == '__main__':
 
             epoch_loss += loss.item()
 
-
         val_loss = 0
 
         dice_stats = {
@@ -152,7 +156,9 @@ if __name__ == '__main__':
 
                 probabilities = torch.softmax(outputs_val, dim=1)
                 preds = torch.argmax(outputs_val, dim=1, keepdim=True)
-                update_dice_stats(dice_stats, preds, labels_val_single, class_names.keys())
+                update_dice_stats(
+                    dice_stats, preds, labels_val_single, class_names.keys()
+                )
         dice_per_class = {
             class_id: compute_dice_from_stats(dice_stats, class_id)
             for class_id in class_names
@@ -171,17 +177,17 @@ if __name__ == '__main__':
             f"Rectum: {dice_per_class[3]:.4f}"
         )
 
-        writer.add_scalar('Loss/train', epoch_loss / len(train_loader), epoch)
-        writer.add_scalar('Loss/validate', val_loss / len(val_loader), epoch)
-
+        writer.add_scalar("Loss/train", epoch_loss / len(train_loader), epoch)
+        writer.add_scalar("Loss/validate", val_loss / len(val_loader), epoch)
 
         if epoch % save_interval == 0:
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-            }, os.path.join(checkpoint_dir, f"unet_model_{epoch}.pth"))
-
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                },
+                os.path.join(checkpoint_dir, f"unet_model_{epoch}.pth"),
+            )
 
     torch.save(model, os.path.join(checkpoint_dir, "unet_model.pth"))
-

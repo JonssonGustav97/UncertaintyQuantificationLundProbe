@@ -30,3 +30,6 @@ __pycache__/
 *.zip
 *.gz
 *.txt
+*.pt
+*.0
+*.png
