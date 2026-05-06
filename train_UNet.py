@@ -123,7 +123,7 @@ if __name__ == "__main__":
         epoch_loss = 0
         scaler = torch.cuda.amp.GradScaler()
 
-        for batch_data in train_loader:
+        for step, batch_data in enumerate(train_loader):
             inputs = batch_data["image"].to(device)
             labels = batch_data["label"].to(device)
             labels_single = convert_labels(labels)
@@ -139,6 +139,26 @@ if __name__ == "__main__":
             scaler.update()
 
             epoch_loss += loss.item()
+
+            with torch.no_grad():
+                step_dice_stats = {
+                    class_id: {"intersection": 0.0, "denominator": 0.0}
+                    for class_id in class_names
+                }
+                preds_train = torch.argmax(outputs.detach(), dim=1, keepdim=True)
+                update_dice_stats(step_dice_stats, preds_train, labels_single, class_names.keys())
+                step_dice = {
+                    class_id: compute_dice_from_stats(step_dice_stats, class_id)
+                    for class_id in class_names
+                }
+
+            print(
+                f"  Step {step + 1}/{len(train_loader)}, "
+                f"Loss: {loss.item():.4f} | "
+                f"Prostate: {step_dice[1]:.4f}, "
+                f"Urethra: {step_dice[2]:.4f}, "
+                f"Rectum: {step_dice[3]:.4f}"
+            )
 
         val_loss = 0
 
