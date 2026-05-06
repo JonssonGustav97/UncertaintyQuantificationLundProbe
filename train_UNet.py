@@ -22,15 +22,15 @@ def convert_labels(labels):
     # "urethra"), so the prostate exclusion mask removed rectum instead of urethra.
     # Class indices unchanged: 1=prostate, 2=urethra, 3=rectum.
     prostate = labels[:, 0:1] > 0
-    urethra  = labels[:, 1:2] > 0  # was mistakenly named "rectum"
-    rectum   = labels[:, 2:3] > 0  # was mistakenly named "urethra"
+    urethra = labels[:, 1:2] > 0  # was mistakenly named "rectum"
+    rectum = labels[:, 2:3] > 0  # was mistakenly named "urethra"
     prostate = prostate & (~urethra)  # now correctly excludes urethra from prostate
 
     labels_single = torch.zeros_like(labels[:, 0:1], dtype=torch.long)
 
     labels_single[prostate] = 1
-    labels_single[urethra]  = 2
-    labels_single[rectum]   = 3
+    labels_single[urethra] = 2
+    labels_single[rectum] = 3
 
     return labels_single
 
@@ -64,7 +64,7 @@ if __name__ == "__main__":
     if verbose:
         print_config()
 
-    checkpoint_dir = "checkpoints_Unet"
+    checkpoint_dir = "database/checkpoints_Unet"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     # root_dir = r"F:\dataset\LundProbe\lund-probe"
@@ -146,7 +146,9 @@ if __name__ == "__main__":
                     for class_id in class_names
                 }
                 preds_train = torch.argmax(outputs.detach(), dim=1, keepdim=True)
-                update_dice_stats(step_dice_stats, preds_train, labels_single, class_names.keys())
+                update_dice_stats(
+                    step_dice_stats, preds_train, labels_single, class_names.keys()
+                )
                 step_dice = {
                     class_id: compute_dice_from_stats(step_dice_stats, class_id)
                     for class_id in class_names

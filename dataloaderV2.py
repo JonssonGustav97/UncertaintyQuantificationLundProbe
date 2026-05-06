@@ -12,19 +12,18 @@ from monai.transforms import (
     ToTensord,
     ResizeD,
     RandFlipd,
-    RandRotate90d, EnsureTyped,
+    RandRotate90d,
+    EnsureTyped,
 )
 from monai.transforms import Resize
 from monai.data import DataLoader
 from monai.transforms.transform import Transform, MapTransform
 from monai.data import PersistentDataset
 
-
-
-
 # --------------------------
 # Helper functions
 # --------------------------
+
 
 def find_file_with_extensions(folder, basename, exts=(".nii", ".nii.gz")):
     """Return the first existing file with one of the given extensions."""
@@ -49,15 +48,12 @@ class LoadMeanMaskd(Transform):
                 data[key] = np.mean(masks, axis=0)
         return data
 
+
 # --------------------------
 # Dataset builder
 # --------------------------
 def build_dataset_dicts(
-        root_dir,
-        val_ratio=0.2,
-        seed=42,
-        dataset_type="basePart",
-        min_annotations=1
+    root_dir, val_ratio=0.2, seed=42, dataset_type="basePart", min_annotations=1
 ):
     root_dir = os.path.join(root_dir, dataset_type)
     patients = sorted(os.listdir(root_dir))
@@ -89,9 +85,7 @@ def build_dataset_dicts(
                 f for f in files if f.lower().startswith("mask_prostate_")
             ]
 
-            urethra_masks = [
-                f for f in files if f.lower().startswith("mask_urethra_")
-            ]
+            urethra_masks = [f for f in files if f.lower().startswith("mask_urethra_")]
 
             if len(prostate_masks) < min_annotations:
                 print(f"[Skip] {patient} prostate < {min_annotations}")
@@ -104,7 +98,8 @@ def build_dataset_dicts(
                 rectum_masks = []
                 if os.path.exists(observer_folder):
                     rectum_masks = [
-                        f for f in os.listdir(observer_folder)
+                        f
+                        for f in os.listdir(observer_folder)
                         if f.lower().startswith("mask_rectum_step2_obs")
                     ]
 
@@ -112,18 +107,18 @@ def build_dataset_dicts(
                         print(f"[Skip] {patient} rectum < {min_annotations}")
                         continue
 
-                data.append({
-                    "image": image_path,
-                    "prostate": [
-                        os.path.join(mr_folder, f) for f in prostate_masks
-                    ],
-                    "urethra": [
-                        os.path.join(mr_folder, f) for f in urethra_masks
-                    ],
-                    "rectum": [
-                        os.path.join(observer_folder, f) for f in rectum_masks
-                    ],
-                })
+                data.append(
+                    {
+                        "image": image_path,
+                        "prostate": [
+                            os.path.join(mr_folder, f) for f in prostate_masks
+                        ],
+                        "urethra": [os.path.join(mr_folder, f) for f in urethra_masks],
+                        "rectum": [
+                            os.path.join(observer_folder, f) for f in rectum_masks
+                        ],
+                    }
+                )
 
             # ---------------------------------
             # TRAIN / VAL DATASET (basePart)
@@ -138,27 +133,28 @@ def build_dataset_dicts(
 
                 for prostate_mask in prostate_masks:
 
-                    name = prostate_mask.lower() \
-                        .replace("mask_prostate_", "") \
-                        .replace(".nii.gz", "") \
+                    name = (
+                        prostate_mask.lower()
+                        .replace("mask_prostate_", "")
+                        .replace(".nii.gz", "")
                         .replace(".nii", "")
+                    )
 
-
-                    urethra_match = [
-                        f for f in urethra_masks if name in f.lower()
-                    ]
+                    urethra_match = [f for f in urethra_masks if name in f.lower()]
 
                     if len(urethra_match) == 0:
                         continue
 
                     urethra_mask = urethra_match[0]
 
-                    data.append({
-                        "image": image_path,
-                        "prostate": os.path.join(mr_folder, prostate_mask),
-                        "urethra": os.path.join(mr_folder, urethra_mask),
-                        "rectum": rectum_path
-                    })
+                    data.append(
+                        {
+                            "image": image_path,
+                            "prostate": os.path.join(mr_folder, prostate_mask),
+                            "urethra": os.path.join(mr_folder, urethra_mask),
+                            "rectum": rectum_path,
+                        }
+                    )
 
         return data
 
@@ -174,16 +170,21 @@ def build_dataset_dicts(
 # Dataloaders
 # --------------------------
 
-def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePart", min_annotations=1):
+
+def get_dataloaders(
+    root_dir, batch_size=2, num_workers=0, dataset_type="basePart", min_annotations=1
+):
     """
     Returns MONAI DataLoaders.
     dataset_type: "basePart" -> train/val with single rectum mask
                   "extendedPart" -> test with multiple observer masks (mean)
     """
-    all_data = build_dataset_dicts(root_dir, dataset_type=dataset_type, min_annotations=min_annotations)
+    all_data = build_dataset_dicts(
+        root_dir, dataset_type=dataset_type, min_annotations=min_annotations
+    )
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-    cache_dir = os.path.join(r"C:\Users\Gustav\PycharmProjects\PythonProject", "monai_cache")
+    cache_dir = os.path.join("database", "monai_cache")
     os.makedirs(cache_dir, exist_ok=True)
 
     if dataset_type == "basePart":
@@ -191,55 +192,98 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
         val_data = all_data["val"]
 
         # --- Training transforms ---
-        train_transforms = Compose([
-            LoadImaged(
-                keys=["image", "prostate", "urethra", "rectum"],
-                dtype=np.float32,
-            ),
-            EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
-            ScaleIntensityd(keys=["image"]),
-            ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
-            ResizeD(keys=["prostate", "urethra", "rectum"], spatial_size=(256, 256, 64), mode="nearest"),
-            RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=0),
-            RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=1),
-            RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=2),
-            RandRotate90d(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, max_k=3),
-            ConcatItemsd(keys=["prostate", "urethra", "rectum"], name="label", dim=0),
-            ToTensord(keys=["image", "label"]),
-        ])
+        train_transforms = Compose(
+            [
+                LoadImaged(
+                    keys=["image", "prostate", "urethra", "rectum"],
+                    dtype=np.float32,
+                ),
+                EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
+                ScaleIntensityd(keys=["image"]),
+                ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
+                ResizeD(
+                    keys=["prostate", "urethra", "rectum"],
+                    spatial_size=(256, 256, 64),
+                    mode="nearest",
+                ),
+                RandFlipd(
+                    keys=["image", "prostate", "urethra", "rectum"],
+                    prob=0.5,
+                    spatial_axis=0,
+                ),
+                RandFlipd(
+                    keys=["image", "prostate", "urethra", "rectum"],
+                    prob=0.5,
+                    spatial_axis=1,
+                ),
+                RandFlipd(
+                    keys=["image", "prostate", "urethra", "rectum"],
+                    prob=0.5,
+                    spatial_axis=2,
+                ),
+                RandRotate90d(
+                    keys=["image", "prostate", "urethra", "rectum"], prob=0.5, max_k=3
+                ),
+                ConcatItemsd(
+                    keys=["prostate", "urethra", "rectum"], name="label", dim=0
+                ),
+                ToTensord(keys=["image", "label"]),
+            ]
+        )
 
         # --- Validation transforms ---
-        val_transforms = Compose([
-            LoadImaged(
-                keys=["image", "prostate", "urethra", "rectum"],
-                dtype=np.float32,
-            ),
-            EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
-            EnsureTyped(keys=["image"], track_meta=True),
-            ScaleIntensityd(keys=["image"]),
-            ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
-            ResizeD(keys=["prostate", "urethra", "rectum"], spatial_size=(256, 256, 64), mode="nearest"),
-            ConcatItemsd(keys=["prostate", "urethra", "rectum"], name="label", dim=0),
-            ToTensord(keys=["image", "label"]),
-        ])
+        val_transforms = Compose(
+            [
+                LoadImaged(
+                    keys=["image", "prostate", "urethra", "rectum"],
+                    dtype=np.float32,
+                ),
+                EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
+                EnsureTyped(keys=["image"], track_meta=True),
+                ScaleIntensityd(keys=["image"]),
+                ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
+                ResizeD(
+                    keys=["prostate", "urethra", "rectum"],
+                    spatial_size=(256, 256, 64),
+                    mode="nearest",
+                ),
+                ConcatItemsd(
+                    keys=["prostate", "urethra", "rectum"], name="label", dim=0
+                ),
+                ToTensord(keys=["image", "label"]),
+            ]
+        )
 
         train_ds = PersistentDataset(
             data=train_data,
             transform=train_transforms,
-            cache_dir=os.path.join(cache_dir, "train")
+            cache_dir=os.path.join(cache_dir, "train"),
         )
 
         val_ds = PersistentDataset(
             data=val_data,
             transform=val_transforms,
-            cache_dir=os.path.join(cache_dir, "val")
+            cache_dir=os.path.join(cache_dir, "val"),
         )
 
-        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, persistent_workers=False)
-        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True, persistent_workers=False)
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=True,
+            persistent_workers=False,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=True,
+            persistent_workers=False,
+        )
 
         return train_loader, val_loader
-
 
     else:
 
@@ -286,27 +330,27 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
 
         test_data = all_data["test"]
 
-        test_transforms = Compose([
-            LoadImaged(
-                keys=["image"],
-            ),
-            StackAnnotations(keys=["prostate", "urethra", "rectum"]),
-            EnsureChannelFirstd(keys=["image"]),
-            EnsureTyped(keys=["image"], track_meta=True),
-            ScaleIntensityd(keys=["image"]),
-            ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
-            ResizeAnnotationsd(
-                keys=["prostate", "urethra", "rectum"],
-                spatial_size=(256, 256, 64)
-            ),
-            ToTensord(keys=["image", "prostate", "urethra", "rectum"]),
-
-        ])
+        test_transforms = Compose(
+            [
+                LoadImaged(
+                    keys=["image"],
+                ),
+                StackAnnotations(keys=["prostate", "urethra", "rectum"]),
+                EnsureChannelFirstd(keys=["image"]),
+                EnsureTyped(keys=["image"], track_meta=True),
+                ScaleIntensityd(keys=["image"]),
+                ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
+                ResizeAnnotationsd(
+                    keys=["prostate", "urethra", "rectum"], spatial_size=(256, 256, 64)
+                ),
+                ToTensord(keys=["image", "prostate", "urethra", "rectum"]),
+            ]
+        )
 
         test_ds = PersistentDataset(
             data=test_data,
             transform=test_transforms,
-            cache_dir=os.path.join(cache_dir, "test")
+            cache_dir=os.path.join(cache_dir, "test"),
         )
 
         test_loader = DataLoader(
@@ -314,8 +358,7 @@ def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePar
             batch_size=batch_size,
             shuffle=False,
             num_workers=num_workers,
-            pin_memory=True
-
+            pin_memory=True,
         )
 
         return test_loader
