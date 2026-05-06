@@ -17,16 +17,20 @@ verbose = True
 
 
 def convert_labels(labels):
+    # FIX: channel order from dataloaderV2 is [prostate=ch0, urethra=ch1, rectum=ch2].
+    # Variables were previously named in the wrong order (ch1 called "rectum", ch2 called
+    # "urethra"), so the prostate exclusion mask removed rectum instead of urethra.
+    # Class indices unchanged: 1=prostate, 2=urethra, 3=rectum.
     prostate = labels[:, 0:1] > 0
-    rectum = labels[:, 1:2] > 0
-    urethra = labels[:, 2:3] > 0
-    prostate = prostate & (~urethra)
+    urethra  = labels[:, 1:2] > 0  # was mistakenly named "rectum"
+    rectum   = labels[:, 2:3] > 0  # was mistakenly named "urethra"
+    prostate = prostate & (~urethra)  # now correctly excludes urethra from prostate
 
     labels_single = torch.zeros_like(labels[:, 0:1], dtype=torch.long)
 
     labels_single[prostate] = 1
-    labels_single[rectum] = 2
-    labels_single[urethra] = 3
+    labels_single[urethra]  = 2
+    labels_single[rectum]   = 3
 
     return labels_single
 

@@ -81,19 +81,34 @@ class DiceCELoss(nn.Module):
         self.dice_weight = dice_weight
         self.bce_weight = bce_weight
         self.smooth = smooth
-        self.ce = nn.CrossEntropyLoss()
+
+        # FIX: register class_weights as a buffer so they move with .to(device).
+        # Previously only DiceLoss received the weights; CrossEntropyLoss was
+        # unweighted, so the tiny urethra class contributed almost zero CE gradient
+        # despite having the largest weight (3.83). Half the total loss ignored urethra.
+        if class_weights is not None:
+            self.register_buffer(
+                "class_weights",
+                torch.as_tensor(class_weights, dtype=torch.float32)
+            )
+        else:
+            self.class_weights = None
+
         self.dice = DiceLoss(smooth=smooth, class_weights=class_weights)
 
     def forward(self, pred, target):
         """
         pred: logits, shape [B, C, D, H, W]
-        target: class indices, shape [B, D, H, W] (not one-hot)
+        target: class indices, shape [B, 1, D, H, W] or [B, D, H, W]
         """
         if target.ndim == 5:
             target = target.squeeze(1)
-
         target = target.long()
-        ce_loss = self.ce(pred, target)
+
+        # FIX: pass class_weights to CE so urethra gets its full gradient weight.
+        # CE needs integer target; one-hot conversion for Dice comes after.
+        weight = self.class_weights.to(pred.device) if self.class_weights is not None else None
+        ce_loss = F.cross_entropy(pred, target, weight=weight)
 
         target = F.one_hot(target, num_classes=pred.size(1))
         target = target.permute(0, 4, 1, 2, 3).contiguous()
