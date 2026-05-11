@@ -8,17 +8,17 @@ from tqdm import tqdm
 from scipy.spatial.distance import cdist
 from scipy.optimize import linear_sum_assignment
 
-#from dataloader import get_dataloaders
+# from dataloader import get_dataloaders
+# from dataloaderV2 import get_dataloaders
 from ValDataloader import get_dataloaders
 from probabilisticUNet import ProbabilisticUnet3D
 import matplotlib.pyplot as plt
 
-
 # -----------------------------
 # Settings
 # -----------------------------
-checkpoint_path = r"C:\Users\Gustav\PycharmProjects\PythonProject\checkpoints\lr0.0001_beta10.0_latent8\best_model.pth"
-root_dir = r"F:/dataset/LundProbe/lund-probe"
+checkpoint_path = "datatbase/models/probunet3d_epoch_500.pth"
+root_dir = "datatbase/LUNDPROBE_TEST"
 
 num_samples = 8
 threshold = 0.5
@@ -35,10 +35,11 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # -----------------------------
 def dice_3d(pred, target, eps=1e-6):
 
-    intersection = (pred * target).sum(dim=(1,2,3,4))
-    denom = pred.sum(dim=(1,2,3,4)) + target.sum(dim=(1,2,3,4))
+    intersection = (pred * target).sum(dim=(1, 2, 3, 4))
+    denom = pred.sum(dim=(1, 2, 3, 4)) + target.sum(dim=(1, 2, 3, 4))
 
     return (2 * intersection + eps) / (denom + eps)
+
 
 def compute_hd(pred, gt, spacing):
     metric = HausdorffDistanceMetric(
@@ -53,12 +54,11 @@ def compute_hd(pred, gt, spacing):
 
 def compute_surface_dice(pred, gt, threshold):
     metric = SurfaceDiceMetric(
-        include_background=False,
-        class_thresholds=[threshold],
-        reduction="mean"
+        include_background=False, class_thresholds=[threshold], reduction="mean"
     )
     metric(pred, gt)
     return metric.aggregate().item()
+
 
 def dice_np(a, b, eps=1e-6):
 
@@ -70,12 +70,13 @@ def dice_distance(a, b):
 
     return 1 - dice_np(a, b)
 
+
 def rbf_kernel(X, Y, sigma=1.0):
-    dists = cdist(X, Y, metric='sqeuclidean')
+    dists = cdist(X, Y, metric="sqeuclidean")
     return np.exp(-dists / (2 * sigma**2))
 
-def calibration_scores(probs, targets, n_bins=15):
 
+def calibration_scores(probs, targets, n_bins=15):
     """
     probs:   (N, C, H, W, D) softmax probabilities
     targets: (N, C, H, W, D) one-hot ground truth
@@ -92,7 +93,7 @@ def calibration_scores(probs, targets, n_bins=15):
 
     for i in range(n_bins):
 
-        mask = (probs >= bins[i]) & (probs < bins[i+1])
+        mask = (probs >= bins[i]) & (probs < bins[i + 1])
 
         if mask.sum() > 0:
 
@@ -111,6 +112,7 @@ def calibration_scores(probs, targets, n_bins=15):
 
     return ece.item(), ace.item()
 
+
 def reliability_bins(probs, targets, n_bins=15):
 
     probs = probs.reshape(-1)
@@ -123,7 +125,7 @@ def reliability_bins(probs, targets, n_bins=15):
 
     for i in range(n_bins):
 
-        mask = (probs >= bins[i]) & (probs < bins[i+1])
+        mask = (probs >= bins[i]) & (probs < bins[i + 1])
 
         if mask.sum() > 0:
             conf = probs[mask].mean().item()
@@ -134,35 +136,34 @@ def reliability_bins(probs, targets, n_bins=15):
 
     return xs, ys
 
+
 def plot_global_reliability(p_stats, u_stats, r_stats, save_path):
 
-    plt.figure(figsize=(8,8))
+    plt.figure(figsize=(8, 8))
 
-    plt.plot([0,1], [0,1], '--', color='black', linewidth=2,
-             label='Perfect Calibration')
+    plt.plot(
+        [0, 1], [0, 1], "--", color="black", linewidth=2, label="Perfect Calibration"
+    )
 
-    plt.plot(p_stats[0], p_stats[1], marker='o',
-             linewidth=2, label='Prostate')
+    plt.plot(p_stats[0], p_stats[1], marker="o", linewidth=2, label="Prostate")
 
-    plt.plot(u_stats[0], u_stats[1], marker='s',
-             linewidth=2, label='Urethra')
+    plt.plot(u_stats[0], u_stats[1], marker="s", linewidth=2, label="Urethra")
 
-    plt.plot(r_stats[0], r_stats[1], marker='^',
-             linewidth=2, label='Rectum')
+    plt.plot(r_stats[0], r_stats[1], marker="^", linewidth=2, label="Rectum")
 
     plt.xlabel("Mean Predicted Probability")
     plt.ylabel("Observed Frequency")
     plt.title("Global Reliability Diagram")
-    plt.xlim(0,1)
-    plt.ylim(0,1)
+    plt.xlim(0, 1)
+    plt.ylim(0, 1)
     plt.grid(True, alpha=0.3)
     plt.legend()
     plt.tight_layout()
     plt.savefig(save_path, dpi=300)
     plt.close()
 
-def ncc_3d(pred, target, eps=1e-8):
 
+def ncc_3d(pred, target, eps=1e-8):
     """
     pred, target: torch tensors (B,1,H,W,D) or (H,W,D)
     """
@@ -182,24 +183,29 @@ def ncc_3d(pred, target, eps=1e-8):
 
     return (numerator / denominator).item()
 
+
 # -----------------------------
 # GED
 # -----------------------------
 def generalized_energy_distance(preds, gts):
 
     d_sy = np.mean([dice_distance(p, g) for p in preds for g in gts])
-    d_ss = np.mean([
-        dice_distance(preds[i], preds[j])
-        for i in range(len(preds))
-        for j in range(len(preds))
-        if i != j
-    ])
-    d_yy = np.mean([
-        dice_distance(gts[i], gts[j])
-        for i in range(len(gts))
-        for j in range(len(gts))
-        if i != j
-    ])
+    d_ss = np.mean(
+        [
+            dice_distance(preds[i], preds[j])
+            for i in range(len(preds))
+            for j in range(len(preds))
+            if i != j
+        ]
+    )
+    d_yy = np.mean(
+        [
+            dice_distance(gts[i], gts[j])
+            for i in range(len(gts))
+            for j in range(len(gts))
+            if i != j
+        ]
+    )
 
     return 2 * d_sy - d_ss - d_yy
 
@@ -227,7 +233,7 @@ def maximum_mean_discrepancy(X, Y):
     X_flat = np.array([x.flatten() for x in X])
     Y_flat = np.array([y.flatten() for y in Y])
 
-    dists = cdist(X_flat, Y_flat, 'sqeuclidean')
+    dists = cdist(X_flat, Y_flat, "sqeuclidean")
     sigma = np.median(dists)
 
     Kxx = rbf_kernel(X_flat, X_flat, sigma)
@@ -245,6 +251,7 @@ def maximum_mean_discrepancy(X, Y):
 
     return mmd
 
+
 def entropy_map(prob_map, eps=1e-8):
     """
     Works for single-channel probability maps.
@@ -254,11 +261,12 @@ def entropy_map(prob_map, eps=1e-8):
         prob_map = prob_map.squeeze(0)
 
     entropy = -(
-        prob_map * torch.log(prob_map + eps) +
-        (1 - prob_map) * torch.log(1 - prob_map + eps)
+        prob_map * torch.log(prob_map + eps)
+        + (1 - prob_map) * torch.log(1 - prob_map + eps)
     )
 
     return entropy
+
 
 def plot_case_results(
     image,
@@ -282,8 +290,8 @@ def plot_case_results(
     else:
         z = image.shape[2] // 2
 
-    img_slice  = image[:, :, z]
-    gt_slice   = gt_mask[:, :, z]
+    img_slice = image[:, :, z]
+    gt_slice = gt_mask[:, :, z]
     pred_slice = pred_mask[:, :, z]
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 6))
@@ -321,7 +329,7 @@ def plot_entropy_results(
     pred_slice = pred_entropy[:, :, z]
     gt_slice = gt_entropy[:, :, z]
 
-    fig, axes = plt.subplots(1, 2, figsize=(12,6))
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6))
 
     axes[0].imshow(img_slice, cmap="gray")
     im1 = axes[0].imshow(pred_slice, cmap="hot", alpha=0.65)
@@ -337,17 +345,16 @@ def plot_entropy_results(
     plt.savefig(
         os.path.join(save_dir, f"{case_name}_{organ_name}_entropy.png"),
         dpi=200,
-        bbox_inches="tight"
+        bbox_inches="tight",
     )
     plt.close()
+
 
 # -----------------------------
 # Load data
 # -----------------------------
 test_loader = get_dataloaders(
-    root_dir=root_dir,
-    batch_size=batch_size,
-    dataset_type="basePart"
+    root_dir=root_dir, batch_size=batch_size, dataset_type="basePart"
 )
 
 
@@ -357,10 +364,10 @@ test_loader = get_dataloaders(
 model = ProbabilisticUnet3D(
     input_channels=1,
     num_classes=4,
-    num_filters=[16, 32, 64, 128],
-    latent_dim=8,
-    no_convs_fcomb=12,
-    beta=10.0
+    num_filters=[32, 64, 128, 192],
+    latent_dim=6,
+    no_convs_fcomb=4,
+    beta=5.0,
 ).to(device)
 
 checkpoint = torch.load(checkpoint_path, map_location=device)
@@ -392,9 +399,9 @@ with torch.no_grad():
         pixdim = meta["pixdim"]
         spacing = pixdim[0, 1:4].cpu().numpy().astype(np.float32)
         gt_prostate = batch["prostate"].to(device)
-        gt_urethra  = batch["urethra"].to(device)
+        gt_urethra = batch["urethra"].to(device)
         gt_prostate = gt_prostate - gt_urethra
-        gt_rectum   = batch["rectum"].to(device)
+        gt_rectum = batch["rectum"].to(device)
 
         B = images.shape[0]
 
@@ -415,21 +422,20 @@ with torch.no_grad():
         mean_prob = samples.mean(dim=0)
 
         pred_prostate = mean_prob[:, 1:2]
-        pred_urethra  = mean_prob[:, 2:3]
-        pred_rectum   = mean_prob[:, 3:4]
+        pred_urethra = mean_prob[:, 2:3]
+        pred_rectum = mean_prob[:, 3:4]
 
         # =====================================================
         # Calibration metrics (use mean GT)
         # =====================================================
         gt_prostate_mean = gt_prostate.mean(dim=1)
-        gt_urethra_mean  = gt_urethra.mean(dim=1)
-        gt_rectum_mean   = gt_rectum.mean(dim=1)
+        gt_urethra_mean = gt_urethra.mean(dim=1)
+        gt_rectum_mean = gt_rectum.mean(dim=1)
 
         entropy_gt = entropy_map(gt_prostate_mean) / np.log(2)
-        entropy_pred_prostate = entropy_map(pred_prostate)/ np.log(2)
-        entropy_pred_rectum = entropy_map(pred_rectum)/ np.log(2)
-        entropy_pred_urethra = entropy_map(pred_urethra)/ np.log(2)
-
+        entropy_pred_prostate = entropy_map(pred_prostate) / np.log(2)
+        entropy_pred_rectum = entropy_map(pred_rectum) / np.log(2)
+        entropy_pred_urethra = entropy_map(pred_urethra) / np.log(2)
 
         all_probs_p.append(pred_prostate.detach().cpu())
         all_targets_p.append(gt_prostate_mean.detach().cpu())
@@ -442,22 +448,22 @@ with torch.no_grad():
 
         ece_p, ace_p = calibration_scores(pred_prostate, gt_prostate_mean)
         ece_u, ace_u = calibration_scores(pred_urethra, gt_urethra_mean)
-        ece_r, ace_r = calibration_scores(pred_rectum,  gt_rectum_mean)
+        ece_r, ace_r = calibration_scores(pred_rectum, gt_rectum_mean)
 
         ncc_prob_p = ncc_3d(pred_prostate, gt_prostate_mean)
-        ncc_prob_u = ncc_3d(pred_urethra,  gt_urethra_mean)
-        ncc_prob_r = ncc_3d(pred_rectum,   gt_rectum_mean)
+        ncc_prob_u = ncc_3d(pred_urethra, gt_urethra_mean)
+        ncc_prob_r = ncc_3d(pred_rectum, gt_rectum_mean)
 
         # =====================================================
         # Dice (binary, use mean GT)
         # =====================================================
         pred_prostate_bin = (pred_prostate > threshold).float()
-        pred_urethra_bin  = (pred_urethra  > threshold).float()
-        pred_rectum_bin   = (pred_rectum   > threshold).float()
+        pred_urethra_bin = (pred_urethra > threshold).float()
+        pred_rectum_bin = (pred_rectum > threshold).float()
 
         gt_prostate_bin = (gt_prostate_mean > threshold).float()
-        gt_urethra_bin  = (gt_urethra_mean  > threshold).float()
-        gt_rectum_bin   = (gt_rectum_mean   > threshold).float()
+        gt_urethra_bin = (gt_urethra_mean > threshold).float()
+        gt_rectum_bin = (gt_rectum_mean > threshold).float()
 
         for b in range(B):
 
@@ -472,7 +478,7 @@ with torch.no_grad():
                 pred_prostate_bin[b, 0].cpu().numpy(),
                 "prostate",
                 case_name,
-                os.path.join(out_dir, "plots")
+                os.path.join(out_dir, "plots"),
             )
 
             # urethra
@@ -482,7 +488,7 @@ with torch.no_grad():
                 pred_urethra_bin[b, 0].cpu().numpy(),
                 "urethra",
                 case_name,
-                os.path.join(out_dir, "plots")
+                os.path.join(out_dir, "plots"),
             )
 
             # rectum
@@ -492,7 +498,7 @@ with torch.no_grad():
                 pred_rectum_bin[b, 0].cpu().numpy(),
                 "rectum",
                 case_name,
-                os.path.join(out_dir, "plots")
+                os.path.join(out_dir, "plots"),
             )
 
             plot_entropy_results(
@@ -501,7 +507,7 @@ with torch.no_grad():
                 entropy_gt[b, 0].cpu().numpy(),
                 case_name,
                 "prostate",
-                os.path.join(out_dir, "entropy_plots")
+                os.path.join(out_dir, "entropy_plots"),
             )
 
             plot_entropy_results(
@@ -510,7 +516,7 @@ with torch.no_grad():
                 entropy_map(gt_urethra_mean[b, 0]).cpu().numpy() / np.log(2),
                 case_name,
                 "urethra",
-                os.path.join(out_dir, "entropy_plots")
+                os.path.join(out_dir, "entropy_plots"),
             )
 
             plot_entropy_results(
@@ -519,12 +525,12 @@ with torch.no_grad():
                 entropy_map(gt_rectum_mean[b, 0]).cpu().numpy() / np.log(2),
                 case_name,
                 "rectum",
-                os.path.join(out_dir, "entropy_plots")
+                os.path.join(out_dir, "entropy_plots"),
             )
 
         dice_p = dice_3d(pred_prostate_bin, gt_prostate_bin).item()
-        dice_u = dice_3d(pred_urethra_bin,  gt_urethra_bin).item()
-        dice_r = dice_3d(pred_rectum_bin,   gt_rectum_bin).item()
+        dice_u = dice_3d(pred_urethra_bin, gt_urethra_bin).item()
+        dice_r = dice_3d(pred_rectum_bin, gt_rectum_bin).item()
 
         sd_p = compute_surface_dice(pred_prostate_bin, gt_prostate_bin, 2.0)
         sd_u = compute_surface_dice(pred_urethra_bin, gt_urethra_bin, 1.0)
@@ -575,69 +581,79 @@ with torch.no_grad():
             hm_u = hungarian_matching(pred_samples_u, gt_samples_u)
             hm_r = hungarian_matching(pred_samples_r, gt_samples_r)
 
-            all_results.append({
-                "case": f"case_{case_idx}_batch_{b}",
-
-                "dice_prostate": dice_p,
-                "dice_urethra": dice_u,
-                "dice_rectum": dice_r,
-
-                "ece_prostate": float(ece_p),
-                "ace_prostate": float(ace_p),
-                "ece_urethra": float(ece_u),
-                "ace_urethra": float(ace_u),
-                "ece_rectum": float(ece_r),
-                "ace_rectum": float(ace_r),
-
-                "ged_prostate": ged_p,
-                "ged_urethra": ged_u,
-                "ged_rectum": ged_r,
-
-                "mmd_prostate": mmd_p,
-                "mmd_urethra": mmd_u,
-                "mmd_rectum": mmd_r,
-
-                "hm_prostate": hm_p,
-                "hm_urethra": hm_u,
-                "hm_rectum": hm_r,
-
-                "NCC_prostate": ncc_prob_p,
-                "NCC_urethra": ncc_prob_u,
-                "NCC_rectum": ncc_prob_r,
-
-                "hd_prostate": hd_p,
-                "hd_urethra": hd_u,
-                "hd_rectum": hd_r,
-
-                "surface_dice_prostate": sd_p,
-                "surface_dice_urethra": sd_u,
-                "surface_dice_rectum": sd_r,
-            })
+            all_results.append(
+                {
+                    "case": f"case_{case_idx}_batch_{b}",
+                    "dice_prostate": dice_p,
+                    "dice_urethra": dice_u,
+                    "dice_rectum": dice_r,
+                    "ece_prostate": float(ece_p),
+                    "ace_prostate": float(ace_p),
+                    "ece_urethra": float(ece_u),
+                    "ace_urethra": float(ace_u),
+                    "ece_rectum": float(ece_r),
+                    "ace_rectum": float(ace_r),
+                    "ged_prostate": ged_p,
+                    "ged_urethra": ged_u,
+                    "ged_rectum": ged_r,
+                    "mmd_prostate": mmd_p,
+                    "mmd_urethra": mmd_u,
+                    "mmd_rectum": mmd_r,
+                    "hm_prostate": hm_p,
+                    "hm_urethra": hm_u,
+                    "hm_rectum": hm_r,
+                    "NCC_prostate": ncc_prob_p,
+                    "NCC_urethra": ncc_prob_u,
+                    "NCC_rectum": ncc_prob_r,
+                    "hd_prostate": hd_p,
+                    "hd_urethra": hd_u,
+                    "hd_rectum": hd_r,
+                    "surface_dice_prostate": sd_p,
+                    "surface_dice_urethra": sd_u,
+                    "surface_dice_rectum": sd_r,
+                }
+            )
 
 
 # -----------------------------
 # Save CSV
 # -----------------------------
-csv_path = os.path.join(out_dir,"eval_results.csv")
+csv_path = os.path.join(out_dir, "eval_results.csv")
 
-with open(csv_path,"w",newline="") as f:
+with open(csv_path, "w", newline="") as f:
 
     writer = csv.DictWriter(
         f,
         fieldnames=[
             "case",
-
-            "dice_prostate","dice_urethra","dice_rectum",
-            "ece_prostate", "ace_prostate",
-            "ece_urethra", "ace_urethra",
-            "ece_rectum", "ace_rectum",
-            "ged_prostate","ged_urethra","ged_rectum",
-            "mmd_prostate","mmd_urethra","mmd_rectum",
-            "hm_prostate","hm_urethra","hm_rectum",
-            "NCC_prostate","NCC_urethra","NCC_rectum",
-            "hd_prostate", "hd_urethra", "hd_rectum",
-            "surface_dice_prostate", "surface_dice_urethra", "surface_dice_rectum",
-        ]
+            "dice_prostate",
+            "dice_urethra",
+            "dice_rectum",
+            "ece_prostate",
+            "ace_prostate",
+            "ece_urethra",
+            "ace_urethra",
+            "ece_rectum",
+            "ace_rectum",
+            "ged_prostate",
+            "ged_urethra",
+            "ged_rectum",
+            "mmd_prostate",
+            "mmd_urethra",
+            "mmd_rectum",
+            "hm_prostate",
+            "hm_urethra",
+            "hm_rectum",
+            "NCC_prostate",
+            "NCC_urethra",
+            "NCC_rectum",
+            "hd_prostate",
+            "hd_urethra",
+            "hd_rectum",
+            "surface_dice_prostate",
+            "surface_dice_urethra",
+            "surface_dice_rectum",
+        ],
     )
 
     writer.writeheader()
@@ -657,10 +673,7 @@ stats_u = reliability_bins(all_probs_u, all_targets_u)
 stats_r = reliability_bins(all_probs_r, all_targets_r)
 
 plot_global_reliability(
-    stats_p,
-    stats_u,
-    stats_r,
-    os.path.join(out_dir, "global_reliability.png")
+    stats_p, stats_u, stats_r, os.path.join(out_dir, "global_reliability.png")
 )
 
 print("Saved global reliability diagram.")
@@ -673,9 +686,9 @@ dice_p = [r["dice_prostate"] for r in all_results]
 dice_u = [r["dice_urethra"] for r in all_results]
 dice_r = [r["dice_rectum"] for r in all_results]
 
-print("Cases:",len(all_results))
-print("Mean Dice Prostate:",np.mean(dice_p))
-print("Mean Dice Urethra:",np.mean(dice_u))
-print("Mean Dice Rectum:",np.mean(dice_r))
+print("Cases:", len(all_results))
+print("Mean Dice Prostate:", np.mean(dice_p))
+print("Mean Dice Urethra:", np.mean(dice_u))
+print("Mean Dice Rectum:", np.mean(dice_r))
 
-print("Results saved to:",csv_path)
+print("Results saved to:", csv_path)

@@ -82,18 +82,20 @@ class FocalTverskyLoss(nn.Module):
         target: one-hot [B, C, D, H, W]
         """
         pred = torch.softmax(pred, dim=1)
-        pred = pred.reshape(pred.size(0), pred.size(1), -1)      # [B, C, N]
+        pred = pred.reshape(pred.size(0), pred.size(1), -1)  # [B, C, N]
         target = target.reshape(target.size(0), target.size(1), -1).float()
 
         # exclude background (class 0)
         pred = pred[:, 1:, :]
         target = target[:, 1:, :]
 
-        tp = (pred * target).sum(dim=2)                          # [B, C-1]
+        tp = (pred * target).sum(dim=2)  # [B, C-1]
         fp = (pred * (1 - target)).sum(dim=2)
         fn = ((1 - pred) * target).sum(dim=2)
 
-        tversky = (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth)
+        tversky = (tp + self.smooth) / (
+            tp + self.alpha * fp + self.beta * fn + self.smooth
+        )
         focal_tversky = (1 - tversky.mean(dim=0)) ** self.gamma  # [C-1]
         return focal_tversky.mean()
 
@@ -118,12 +120,19 @@ class FocalTverskyCELoss(nn.Module):
         beta=0.7,
         gamma=0.75,
         smooth=1e-5,
-        class_weights=[0.1, 0.1063026711344719, 3.8273065090179443, 0.06629583984613419],
+        class_weights=[
+            0.1,
+            0.1063026711344719,
+            3.8273065090179443,
+            0.06629583984613419,
+        ],
     ):
         super().__init__()
         self.tversky_weight = tversky_weight
         self.ce_weight = ce_weight
-        self.tversky = FocalTverskyLoss(alpha=alpha, beta=beta, gamma=gamma, smooth=smooth)
+        self.tversky = FocalTverskyLoss(
+            alpha=alpha, beta=beta, gamma=gamma, smooth=smooth
+        )
 
         if class_weights is not None:
             self.register_buffer(
@@ -141,7 +150,11 @@ class FocalTverskyCELoss(nn.Module):
             target = target.squeeze(1)
         target = target.long()
 
-        weight = self.class_weights.to(pred.device) if self.class_weights is not None else None
+        weight = (
+            self.class_weights.to(pred.device)
+            if self.class_weights is not None
+            else None
+        )
         ce_loss = F.cross_entropy(pred, target, weight=weight)
 
         target_onehot = F.one_hot(target, num_classes=pred.size(1))
@@ -168,7 +181,8 @@ class DiceCELoss(nn.Module):
         dice_weight=1.0,
         bce_weight=1.0,
         smooth=1e-5,
-        class_weights=[9.492778190178797e-05, 0.1063026711344719, 3.8273065090179443, 0.06629583984613419],
+        # class_weights=[9.492778190178797e-05, 0.1063026711344719, 3.8273065090179443, 0.06629583984613419],
+        class_weights=None,
     ):
         super(DiceCELoss, self).__init__()
         self.dice_weight = dice_weight
@@ -181,8 +195,7 @@ class DiceCELoss(nn.Module):
         # despite having the largest weight (3.83). Half the total loss ignored urethra.
         if class_weights is not None:
             self.register_buffer(
-                "class_weights",
-                torch.as_tensor(class_weights, dtype=torch.float32)
+                "class_weights", torch.as_tensor(class_weights, dtype=torch.float32)
             )
         else:
             self.class_weights = None
@@ -200,7 +213,11 @@ class DiceCELoss(nn.Module):
 
         # FIX: pass class_weights to CE so urethra gets its full gradient weight.
         # CE needs integer target; one-hot conversion for Dice comes after.
-        weight = self.class_weights.to(pred.device) if self.class_weights is not None else None
+        weight = (
+            self.class_weights.to(pred.device)
+            if self.class_weights is not None
+            else None
+        )
         ce_loss = F.cross_entropy(pred, target, weight=weight)
 
         target = F.one_hot(target, num_classes=pred.size(1))
