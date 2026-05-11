@@ -1,1 +1,1 @@
-../../obsidian/projects/research/UncertaintyQuantificationLundProbe/docs/urethra-dice-fix-plan.md
+../../obsidian/projects/research/deal241-uncertainty/docs/urethra-dice-fix-plan.md

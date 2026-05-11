@@ -1,1 +1,1 @@
-../../obsidian/projects/research/UncertaintyQuantificationLundProbe/docs/differentiable-calibration-loss.md
+../../obsidian/projects/research/deal241-uncertainty/docs/differentiable-calibration-loss.md

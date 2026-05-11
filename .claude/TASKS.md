@@ -1,1 +1,1 @@
-../../obsidian/projects/research/UncertaintyQuantificationLundProbe/claude/tasks.md
+../../obsidian/projects/research/deal241-uncertainty/claude/tasks.md

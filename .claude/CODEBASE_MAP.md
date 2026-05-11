@@ -1,1 +1,1 @@
-../../obsidian/projects/research/UncertaintyQuantificationLundProbe/claude/codebase_map.md
+../../obsidian/projects/research/deal241-uncertainty/claude/codebase_map.md

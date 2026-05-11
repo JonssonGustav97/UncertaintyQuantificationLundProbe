@@ -1,1 +1,1 @@
-../../obsidian/projects/research/UncertaintyQuantificationLundProbe/docs/loss-function-redesign.md
+../../obsidian/projects/research/deal241-uncertainty/docs/loss-function-redesign.md

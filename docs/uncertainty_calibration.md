@@ -1,1 +1,1 @@
-../../obsidian/projects/research/UncertaintyQuantificationLundProbe/docs/uncertainty_calibration.md
+../../obsidian/projects/research/deal241-uncertainty/docs/uncertainty_calibration.md
