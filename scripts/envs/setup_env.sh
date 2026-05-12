@@ -6,7 +6,7 @@ conda create --solver=libmamba -y -n lundprobe -c conda-forge python=3.12
 conda activate lundprobe
 
 # Core scientific stack
-pip install numpy==2.4.2 scipy==1.17.1 pandas==3.0.1
+pip install numpy==1.26.4 scipy==1.17.1 pandas==3.0.1
 
 # Image processing
 pip install pillow==12.0.0 imageio==2.37.2 tifffile==2026.3.3
