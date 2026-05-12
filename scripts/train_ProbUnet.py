@@ -50,6 +50,9 @@ if __name__ == "__main__":
     parser.add_argument("--run_id", type=str, default=None)
     parser.add_argument("--metrics_dir", type=str, default=None)
     parser.add_argument("--tensorboard_dir", type=str, default=None)
+    parser.add_argument("--root_dir", type=str, default="database/LundProbe/lund-probe")
+    parser.add_argument("--loss", type=str, default="focal_tversky",
+                        choices=["focal_tversky", "dice_ce"])
     args = parser.parse_args()
 
     batch_size = args.batch
@@ -59,14 +62,14 @@ if __name__ == "__main__":
     latent_dim = args.latent
     patience = args.patience
     run_id = args.run_id
+    root_dir = args.root_dir
+    loss_fn_name = args.loss
 
     num_workers = 8
     use_amp = False
     grad_clip_max_norm = 1.0
 
-    root_dir = "database/LundProbe/lund-probe"
-
-    exp_name = f"lr{learning_rate}_beta{beta}_latent{latent_dim}"
+    exp_name = f"lr{learning_rate}_beta{beta}_latent{latent_dim}_{loss_fn_name}"
     checkpoint_dir = os.path.join("database/checkpoints", exp_name)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
@@ -127,6 +130,7 @@ if __name__ == "__main__":
         latent_dim=latent_dim,
         no_convs_fcomb=12,
         beta=beta,
+        loss=loss_fn_name,
     ).to(device)
 
     if device.type == "cuda" and use_amp:

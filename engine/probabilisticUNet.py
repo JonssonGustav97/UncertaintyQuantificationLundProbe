@@ -298,6 +298,7 @@ class ProbabilisticUnet3D(nn.Module):
         no_convs_fcomb=4,
         beta=10.0,
         class_weights=None,
+        loss="focal_tversky",
     ):
         super(ProbabilisticUnet3D, self).__init__()
         self.input_channels = input_channels
@@ -308,7 +309,14 @@ class ProbabilisticUnet3D(nn.Module):
         self.no_convs_fcomb = no_convs_fcomb
         self.initializers = {"w": "he_normal", "b": "normal"}
         self.beta = beta
-        self.reconstruction_loss_fn = FocalTverskyCELoss()
+        if loss == "focal_tversky":
+            self.reconstruction_loss_fn = FocalTverskyCELoss()
+        else:
+            self.reconstruction_loss_fn = DiceCELoss(
+                dice_weight=1.0,
+                bce_weight=1.0,
+                class_weights=[0.1, 0.106, 3.83, 0.066],
+            )
 
         self.unet = Unet3D(
             self.input_channels,
