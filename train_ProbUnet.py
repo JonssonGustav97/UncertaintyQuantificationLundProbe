@@ -11,6 +11,12 @@ from engine.dataloaderV2 import get_dataloaders
 from engine.probabilisticUNet import ProbabilisticUnet3D
 from engine.label_utils import convert_labels
 
+try:
+    from comet_ml import Experiment as CometExperiment
+    _COMET_AVAILABLE = True
+except ImportError:
+    _COMET_AVAILABLE = False
+
 
 def update_dice_stats(stats, pred, target, class_ids):
     for class_id in class_ids:
@@ -53,6 +59,7 @@ if __name__ == "__main__":
     parser.add_argument("--root_dir", type=str, default="database/LundProbe/lund-probe")
     parser.add_argument("--loss", type=str, default="focal_tversky",
                         choices=["focal_tversky", "dice_ce"])
+    parser.add_argument("--is_comet", type=int, default=0, choices=[0, 1])
     args = parser.parse_args()
 
     batch_size = args.batch
@@ -86,6 +93,28 @@ if __name__ == "__main__":
 
     _log_file = open(os.path.join(checkpoint_dir, f"{exp_name}_train.log"), "a")
     sys.stdout = _Tee(sys.__stdout__, _log_file)
+
+    comet_project = "deal241-uncertainty"
+    comet_workspace = "vuhoangminh"
+    if args.is_comet and _COMET_AVAILABLE:
+        comet_api_key = os.environ.get("COMET_API_KEY", "")
+        experiment = CometExperiment(
+            api_key=comet_api_key,
+            project_name=comet_project,
+            workspace=comet_workspace,
+        )
+        experiment.set_name(exp_name)
+        experiment.log_parameters({
+            "lr": learning_rate,
+            "beta": beta,
+            "latent_dim": latent_dim,
+            "loss_fn": loss_fn_name,
+            "epochs": num_epochs,
+            "batch_size": batch_size,
+            "patience": patience,
+        })
+    else:
+        experiment = None
 
     metrics_dir = args.metrics_dir or checkpoint_dir
     os.makedirs(metrics_dir, exist_ok=True)
@@ -310,6 +339,19 @@ if __name__ == "__main__":
                 f"Rectum: {dice_per_class[3]:.4f}"
             )
 
+            if experiment is not None:
+                experiment.log_metrics(
+                    {
+                        "train_loss": train_loss,
+                        "val_loss": val_loss,
+                        "dice_prostate": dice_per_class[1],
+                        "dice_urethra": dice_per_class[3],
+                        "dice_rectum": dice_per_class[2],
+                        **posterior_stats,
+                    },
+                    epoch=epoch + 1,
+                )
+
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
                 epochs_without_improve = 0
@@ -355,4 +397,5 @@ if __name__ == "__main__":
                 break
 
     finally:
-        pass
+        if experiment is not None:
+            experiment.end()
