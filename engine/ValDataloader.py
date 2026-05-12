@@ -1,0 +1,190 @@
+import os
+import nibabel as nib
+import numpy as np
+import torch
+from sklearn.model_selection import train_test_split
+from monai.transforms import (
+    Compose,
+    LoadImaged,
+    EnsureChannelFirstd,
+    ScaleIntensityd,
+    ConcatItemsd,
+    ToTensord,
+    ResizeD,
+    RandFlipd,
+    RandRotate90d, ToDeviced, EnsureTyped,
+)
+from monai.transforms import Resize
+from monai.data import Dataset, DataLoader
+from monai.transforms.transform import Transform, MapTransform
+
+
+def find_file_with_extensions(folder, basename, exts=(".nii", ".nii.gz")):
+    for ext in exts:
+        path = os.path.join(folder, f"{basename}{ext}")
+        if os.path.exists(path):
+            return path
+    return None
+
+
+class LoadMeanMaskd(Transform):
+    def __init__(self, keys):
+        self.keys = keys
+
+    def __call__(self, data):
+        for key in self.keys:
+            paths = data[key]
+            if isinstance(paths, list):
+                masks = [nib.load(p).get_fdata() for p in paths]
+                data[key] = np.mean(masks, axis=0)
+        return data
+
+
+def build_dataset_dicts(
+        root_dir,
+        val_ratio=0.2,
+        seed=42,
+        dataset_type="basePart",
+        min_annotations=1
+):
+    root_dir = os.path.join(root_dir, dataset_type)
+    patients = sorted(os.listdir(root_dir))
+    patients = [p for p in patients if os.path.isdir(os.path.join(root_dir, p))]
+
+    if dataset_type == "basePart":
+        train_patients, val_patients = train_test_split(
+            patients, test_size=val_ratio, random_state=seed
+        )
+        dataset_splits = {"train": train_patients, "val": val_patients}
+    else:
+        dataset_splits = {"test": patients}
+
+    def collect_samples(patient_list):
+        data = []
+
+        for patient in patient_list:
+            mr_folder = os.path.join(root_dir, patient, "MR_StorT2")
+            observer_folder = os.path.join(mr_folder, "observerData")
+
+            image_path = find_file_with_extensions(mr_folder, "image")
+
+            if image_path is None:
+                print(f"[Skip] No image for {patient}")
+                continue
+
+            files = os.listdir(mr_folder)
+            prostate_masks = [
+                f for f in files if f.lower().startswith("mask_prostate_")
+            ]
+            urethra_masks = [
+                f for f in files if f.lower().startswith("mask_urethra_")
+            ]
+
+            if len(prostate_masks) < min_annotations:
+                print(f"[Skip] {patient} prostate < {min_annotations}")
+                continue
+
+            else:
+                rectum_path = find_file_with_extensions(mr_folder, "mask_Rectum")
+
+                if rectum_path is None:
+                    print(f"[Skip] No rectum mask for {patient}")
+                    continue
+
+                prostate_paths = [
+                    os.path.join(mr_folder, f) for f in prostate_masks
+                ]
+
+                urethra_paths = [
+                    os.path.join(mr_folder, f) for f in urethra_masks
+                ]
+
+                if len(prostate_paths) != 4:
+                    continue
+
+                if len(urethra_paths) != 4:
+                    continue
+
+                data.append({
+                    "image": image_path,
+                    "prostate": prostate_paths,
+                    "urethra": urethra_paths,
+                    "rectum": [rectum_path]
+                })
+
+        return data
+
+    all_data = {k: collect_samples(v) for k, v in dataset_splits.items()}
+
+    for k, v in all_data.items():
+        print(f"[Info] {k} samples: {len(v)}")
+
+    return all_data
+
+
+def get_dataloaders(root_dir, batch_size=2, num_workers=0, dataset_type="basePart", min_annotations=1):
+    all_data = build_dataset_dicts(root_dir, dataset_type=dataset_type, min_annotations=min_annotations)
+
+    class StackAnnotations(Transform):
+        def __init__(self, keys):
+            self.keys = keys
+
+        def __call__(self, data):
+            for key in self.keys:
+                paths = data[key]
+                if isinstance(paths, list):
+                    masks = []
+                    for p in paths:
+                        arr = nib.load(p).get_fdata().astype(np.float32)
+                        if arr.ndim == 3:
+                            arr = arr[np.newaxis, ...]
+                        masks.append(arr)
+                    data[key] = np.stack(masks, axis=0).astype(np.float32)
+            return data
+
+    class ResizeAnnotationsd(MapTransform):
+        def __init__(self, keys, spatial_size):
+            super().__init__(keys)
+            self.spatial_size = spatial_size
+            self.resizer = Resize(spatial_size=spatial_size, mode="nearest")
+
+        def __call__(self, data):
+            for key in self.keys:
+                if key in data:
+                    ann = data[key]
+                    resized = []
+                    for i in range(ann.shape[0]):
+                        resized_mask = self.resizer(ann[i])
+                        if resized_mask.ndim == 3:
+                            resized_mask = resized_mask[np.newaxis, ...]
+                        resized.append(resized_mask)
+                    data[key] = np.stack(resized, axis=0).astype(np.float32)
+            return data
+
+    test_data = all_data["val"]
+
+    test_transforms = Compose([
+        LoadImaged(keys=["image"]),
+        StackAnnotations(keys=["prostate", "urethra", "rectum"]),
+        EnsureChannelFirstd(keys=["image"]),
+        EnsureTyped(keys=["image"], track_meta=True),
+        ScaleIntensityd(keys=["image"]),
+        ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
+        ResizeAnnotationsd(
+            keys=["prostate", "urethra", "rectum"],
+            spatial_size=(256, 256, 64)
+        ),
+        ToTensord(keys=["image", "prostate", "urethra", "rectum"]),
+    ])
+
+    test_ds = Dataset(test_data, transform=test_transforms)
+
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True
+    )
+
+    return test_loader

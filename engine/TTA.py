@@ -14,10 +14,6 @@ class MONAITTAPredictor:
         self.model.to(self.device)
         self.model.eval()
 
-        # -----------------------------
-        # ONLY FORWARD TRANSFORMS
-        # (NO inverse stored → avoids mismatch)
-        # -----------------------------
         self.tta_transforms = [
             ("id", lambda x: x),
 
@@ -36,10 +32,6 @@ class MONAITTAPredictor:
         assert x.ndim == 5, f"Expected (B,C,H,W,D), got {x.shape}"
 
     def _inverse_flip(self, x, name):
-        """
-        Flip inversion MUST match transform name explicitly.
-        This avoids ambiguity in multi-axis flips.
-        """
         if name == "id":
             return x
         if name == "flip_h":
@@ -56,31 +48,19 @@ class MONAITTAPredictor:
             return torch.flip(x, dims=(3, 4))
         if name == "flip_hwd":
             return torch.flip(x, dims=(2, 3, 4))
-
         raise ValueError(f"Unknown transform: {name}")
 
     @torch.no_grad()
     def predict(self, x):
-
         self._check_input(x)
         x = x.to(self.device)
 
         preds = []
-
         for name, transform in self.tta_transforms:
-
-            # -------------------------
-            # forward transform
-            # -------------------------
             aug_x = transform(x)
-
             logits = self.model(aug_x)
-
-            # IMPORTANT: inverse BEFORE softmax
             logits = self._inverse_flip(logits, name)
-
             probs = torch.softmax(logits, dim=1)
-
             preds.append(probs.cpu())
 
         return torch.stack(preds, dim=0)

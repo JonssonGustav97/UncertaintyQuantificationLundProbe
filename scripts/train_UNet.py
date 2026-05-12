@@ -1,4 +1,3 @@
-# General imports
 import os
 import torch
 
@@ -9,30 +8,11 @@ from monai.transforms import Activations
 from monai.networks.nets import UNet
 from monai.metrics import DiceMetric
 
-from dataloaderV2 import get_dataloaders
-from losses import DiceCELoss
+from engine.dataloaderV2 import get_dataloaders
+from engine.losses import DiceCELoss
+from engine.label_utils import convert_labels
 
 verbose = True
-# -------------------------- Configuration -------------------------- //
-
-
-def convert_labels(labels):
-    # FIX: channel order from dataloaderV2 is [prostate=ch0, urethra=ch1, rectum=ch2].
-    # Variables were previously named in the wrong order (ch1 called "rectum", ch2 called
-    # "urethra"), so the prostate exclusion mask removed rectum instead of urethra.
-    # Class indices unchanged: 1=prostate, 2=urethra, 3=rectum.
-    prostate = labels[:, 0:1] > 0
-    urethra = labels[:, 1:2] > 0  # was mistakenly named "rectum"
-    rectum = labels[:, 2:3] > 0  # was mistakenly named "urethra"
-    prostate = prostate & (~urethra)  # now correctly excludes urethra from prostate
-
-    labels_single = torch.zeros_like(labels[:, 0:1], dtype=torch.long)
-
-    labels_single[prostate] = 1
-    labels_single[urethra] = 2
-    labels_single[rectum] = 3
-
-    return labels_single
 
 
 def compute_dice_from_stats(stats, class_id, eps=1e-6):
@@ -67,7 +47,6 @@ if __name__ == "__main__":
     checkpoint_dir = "database/checkpoints_Unet"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    # root_dir = r"F:\dataset\LundProbe\lund-probe"
     root_dir = "database/LUNDPROBE_TEST"
 
     train_loader, val_loader = get_dataloaders(
@@ -93,16 +72,13 @@ if __name__ == "__main__":
     ).to(device)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-
     criterion = DiceCELoss(dice_weight=1.0, bce_weight=1.0)
 
     if checkpoint_path:
         print(f"Loading checkpoint from {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path)
-
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-
         start_epoch = checkpoint["epoch"] + 1
         print(f"Resuming training from epoch {start_epoch}")
     else:
@@ -111,11 +87,7 @@ if __name__ == "__main__":
     model.train()
 
     writer = SummaryWriter(log_dir=checkpoint_dir)
-    class_names = {
-        1: "prostate",
-        2: "urethra",
-        3: "rectum",
-    }
+    class_names = {1: "prostate", 2: "urethra", 3: "rectum"}
     softmax_activation = Activations(softmax=True, dim=1)
 
     for epoch in range(start_epoch, num_epochs):
@@ -146,9 +118,7 @@ if __name__ == "__main__":
                     for class_id in class_names
                 }
                 preds_train = torch.argmax(outputs.detach(), dim=1, keepdim=True)
-                update_dice_stats(
-                    step_dice_stats, preds_train, labels_single, class_names.keys()
-                )
+                update_dice_stats(step_dice_stats, preds_train, labels_single, class_names.keys())
                 step_dice = {
                     class_id: compute_dice_from_stats(step_dice_stats, class_id)
                     for class_id in class_names
@@ -163,7 +133,6 @@ if __name__ == "__main__":
             )
 
         val_loss = 0
-
         dice_stats = {
             class_id: {"intersection": 0.0, "denominator": 0.0}
             for class_id in class_names
@@ -182,9 +151,8 @@ if __name__ == "__main__":
 
                 probabilities = torch.softmax(outputs_val, dim=1)
                 preds = torch.argmax(outputs_val, dim=1, keepdim=True)
-                update_dice_stats(
-                    dice_stats, preds, labels_val_single, class_names.keys()
-                )
+                update_dice_stats(dice_stats, preds, labels_val_single, class_names.keys())
+
         dice_per_class = {
             class_id: compute_dice_from_stats(dice_stats, class_id)
             for class_id in class_names
@@ -195,7 +163,6 @@ if __name__ == "__main__":
             f"Train Loss: {epoch_loss / len(train_loader):.4f}, "
             f"Val Loss: {val_loss / len(val_loader):.4f}"
         )
-
         print(
             f"Dice | "
             f"Prostate: {dice_per_class[1]:.4f}, "

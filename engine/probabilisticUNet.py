@@ -1,19 +1,16 @@
-# probunet3d.py
 # 3D adaptation of the provided 2D Probabilistic U-Net implementation.
-# Assumes init_weights and init_weights_orthogonal_normal are available (same as your 2D code).
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal, Independent, kl
 import numpy as np
-from losses import DiceCELoss
+from engine.losses import DiceCELoss
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def init_weights(m):
-    """Applies Xavier uniform initialization to Conv and Linear layers."""
     if isinstance(m, (nn.Conv3d, nn.ConvTranspose3d, nn.Linear)):
         nn.init.xavier_uniform_(m.weight)
         if m.bias is not None:
@@ -21,11 +18,6 @@ def init_weights(m):
 
 
 def soft_dice_loss(pred, target, smooth=1e-5):
-    """
-    pred: (B, C, H, W)
-    target: (B,H,W) OR (B,1,H,W) OR (B,1,1,H,W)
-    """
-
     pred = torch.softmax(pred, dim=1)
     while target.ndim > 3:
         target = target.squeeze(1)
@@ -45,16 +37,12 @@ def soft_dice_loss(pred, target, smooth=1e-5):
 
 
 def init_weights_orthogonal_normal(m):
-    """Applies orthogonal initialization to Conv and Linear layers."""
     if isinstance(m, (nn.Conv3d, nn.ConvTranspose3d, nn.Linear)):
         nn.init.orthogonal_(m.weight)
         if m.bias is not None:
             nn.init.constant_(m.bias, 0)
 
 
-# -----------------------
-# Simple 3D U-Net backbone
-# -----------------------
 class ConvBlock3D(nn.Module):
     def __init__(self, in_ch, out_ch, no_convs=2, padding=1):
         super().__init__()
@@ -104,9 +92,7 @@ class Unet3D(nn.Module):
         reversed_filters = list(reversed(num_filters))
 
         for i in range(len(reversed_filters) - 1):
-
             up_out_ch = reversed_filters[i + 1]
-
             self.up_blocks.append(
                 nn.ModuleDict(
                     {
@@ -121,13 +107,10 @@ class Unet3D(nn.Module):
             )
 
         self.channel_reduce = nn.Conv3d(num_filters[0], num_filters[0], kernel_size=1)
-
         self.final_conv = nn.Conv3d(num_filters[0], out_ch, 1)
-
         self.apply(init_weights)
 
     def forward(self, x, apply_last_layer=False):
-
         encs = []
         out = x
 
@@ -139,21 +122,17 @@ class Unet3D(nn.Module):
         out = encs[-1]
 
         for i, up in enumerate(self.up_blocks):
-
             out = up["up"](out)
-
             enc = encs[-2 - i]
 
             if out.shape[2:] != enc.shape[2:]:
                 min_d = min(out.shape[2], enc.shape[2])
                 min_h = min(out.shape[3], enc.shape[3])
                 min_w = min(out.shape[4], enc.shape[4])
-
                 out = out[:, :, :min_d, :min_h, :min_w]
                 enc = enc[:, :, :min_d, :min_h, :min_w]
 
             out = torch.cat([enc, out], dim=1)
-
             out = up["conv"](out)
 
         out = self.channel_reduce(out)
@@ -164,14 +143,7 @@ class Unet3D(nn.Module):
         return out
 
 
-# -----------------------
-# Encoder for prior/posterior (3D)
-# -----------------------
 class Encoder3D(nn.Module):
-    """
-    Similar to 2D Encoder but using 3D convs and AvgPool3d.
-    """
-
     def __init__(
         self,
         input_channels,
@@ -219,9 +191,6 @@ class Encoder3D(nn.Module):
         return self.layers(input)
 
 
-# -----------------------
-# Axis Aligned Gaussian (3D)
-# -----------------------
 class AxisAlignedConvGaussian3D(nn.Module):
     def __init__(
         self,
@@ -260,22 +229,20 @@ class AxisAlignedConvGaussian3D(nn.Module):
             self.conv_layer.bias[self.latent_dim:].fill_(-2.0)
 
     def forward(self, input, segm=None):
-        # concatenate segmentation if provided
         if segm is not None:
             input = torch.cat((input, segm), dim=1)
 
-        encoding = self.encoder(input)  # B x C x D x H x W
+        encoding = self.encoder(input)
 
-        # global spatial mean over D,H,W -> B x C x 1 x 1 x 1
         encoding = torch.mean(encoding, dim=2, keepdim=True)
         encoding = torch.mean(encoding, dim=3, keepdim=True)
         encoding = torch.mean(encoding, dim=4, keepdim=True)
 
-        mu_log_sigma = self.conv_layer(encoding)  # B x (2*latent) x 1 x 1 x 1
+        mu_log_sigma = self.conv_layer(encoding)
         mu_log_sigma = torch.squeeze(mu_log_sigma, dim=4)
         mu_log_sigma = torch.squeeze(mu_log_sigma, dim=3)
         mu_log_sigma = torch.squeeze(mu_log_sigma, dim=2)
-        # mu_log_sigma is B x (2*latent)
+
         mu = mu_log_sigma[:, : self.latent_dim]
         log_sigma = mu_log_sigma[:, self.latent_dim :]
         log_sigma = torch.clamp(log_sigma, -5.0, 2.0)
@@ -294,54 +261,33 @@ class Fcomb3D(nn.Module):
         no_convs_fcomb,
         initializers,
     ):
-
         super().__init__()
 
         self.num_filters = num_filters
         self.latent_dim = latent_dim
 
         layers = []
-
         layers.append(
             nn.Conv3d(num_filters[0] + latent_dim, num_filters[0], kernel_size=1)
         )
-
         layers.append(nn.ReLU(inplace=True))
 
         for _ in range(no_convs_fcomb - 2):
-
             layers.append(nn.Conv3d(num_filters[0], num_filters[0], kernel_size=1))
-
             layers.append(nn.ReLU(inplace=True))
 
         self.layers = nn.Sequential(*layers)
-
         self.last_layer = nn.Conv3d(num_filters[0], num_classes, kernel_size=1)
-
         self.apply(init_weights)
 
     def forward(self, feature_map, z):
-
-        # feature_map: [B, C, D, H, W]
-        # z: [B, latent_dim]
-
         B, C, D, H, W = feature_map.shape
-
-        z = z.view(B, self.latent_dim, 1, 1, 1)
-
-        # broadcast latent vector
-        z = z.expand(-1, -1, D, H, W)
-
+        z = z.view(B, self.latent_dim, 1, 1, 1).expand(-1, -1, D, H, W)
         x = torch.cat([feature_map, z], dim=1)
-
         x = self.layers(x)
-
         return self.last_layer(x)
 
 
-# -----------------------
-# Probabilistic U-Net 3D
-# -----------------------
 class ProbabilisticUnet3D(nn.Module):
     def __init__(
         self,
@@ -361,7 +307,6 @@ class ProbabilisticUnet3D(nn.Module):
         self.no_convs_fcomb = no_convs_fcomb
         self.initializers = {"w": "he_normal", "b": "normal"}
         self.beta = beta
-        # self.reconstruction_loss_fn = DiceCELoss(dice_weight=1.0, bce_weight=1.0)
         self.reconstruction_loss_fn = DiceCELoss(
             dice_weight=1.0, bce_weight=1.0, class_weights=None
         )
@@ -400,8 +345,6 @@ class ProbabilisticUnet3D(nn.Module):
         ).to(device)
 
     def forward(self, patch, segm=None, training=True):
-        # Build the posterior whenever labels are available so validation can
-        # still compute the ELBO under torch.no_grad().
         if segm is not None:
             self.posterior_latent_space = self.posterior.forward(patch, segm)
         self.prior_latent_space = self.prior.forward(patch)

@@ -22,28 +22,25 @@ def move_europrobe_contents(source_root, target_root):
         mr_folder = os.path.join(target_patient_path, TARGET_SUBFOLDER)
 
         if not os.path.isdir(europrobe_path):
-            print(f"⚠ No europrobe folder for {patient}, skipping.")
+            print(f"No europrobe folder for {patient}, skipping.")
             continue
 
         if not os.path.isdir(mr_folder):
-            print(f"⚠ No {TARGET_SUBFOLDER} folder for {patient}, skipping.")
+            print(f"No {TARGET_SUBFOLDER} folder for {patient}, skipping.")
             continue
 
         for item in os.listdir(europrobe_path):
             src_item = os.path.join(europrobe_path, item)
             dst_item = os.path.join(mr_folder, item)
 
-            # Avoid overwriting
             if os.path.exists(dst_item):
                 dst_item = os.path.join(mr_folder, f"moved_{item}")
 
             shutil.move(src_item, dst_item)
 
-        print(f"✔ Moved europrobe contents for {patient}")
+        print(f"Moved europrobe contents for {patient}")
 
 
-# Process both datasets
 move_europrobe_contents(base1, base)
 move_europrobe_contents(extended1, extended)
-
 print("Done.")

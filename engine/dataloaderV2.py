@@ -11,8 +11,6 @@ from monai.transforms import (
     ConcatItemsd,
     ToTensord,
     ResizeD,
-    RandFlipd,
-    RandRotate90d,
     EnsureTyped,
 )
 from monai.transforms import Resize
@@ -20,13 +18,8 @@ from monai.data import DataLoader
 from monai.transforms.transform import Transform, MapTransform
 from monai.data import PersistentDataset
 
-# --------------------------
-# Helper functions
-# --------------------------
-
 
 def find_file_with_extensions(folder, basename, exts=(".nii", ".nii.gz")):
-    """Return the first existing file with one of the given extensions."""
     for ext in exts:
         path = os.path.join(folder, f"{basename}{ext}")
         if os.path.exists(path):
@@ -35,8 +28,6 @@ def find_file_with_extensions(folder, basename, exts=(".nii", ".nii.gz")):
 
 
 class LoadMeanMaskd(Transform):
-    """Load multiple mask files and return their mean (soft mask)."""
-
     def __init__(self, keys):
         self.keys = keys
 
@@ -49,9 +40,6 @@ class LoadMeanMaskd(Transform):
         return data
 
 
-# --------------------------
-# Dataset builder
-# --------------------------
 def build_dataset_dicts(
     root_dir, val_ratio=0.2, seed=42, dataset_type="basePart", min_annotations=1
 ):
@@ -84,16 +72,12 @@ def build_dataset_dicts(
             prostate_masks = [
                 f for f in files if f.lower().startswith("mask_prostate_")
             ]
-
             urethra_masks = [f for f in files if f.lower().startswith("mask_urethra_")]
 
             if len(prostate_masks) < min_annotations:
                 print(f"[Skip] {patient} prostate < {min_annotations}")
                 continue
 
-            # ---------------------------------
-            # TEST DATASET (extendedPart)
-            # ---------------------------------
             if dataset_type == "extendedPart":
                 rectum_masks = []
                 if os.path.exists(observer_folder):
@@ -120,11 +104,7 @@ def build_dataset_dicts(
                     }
                 )
 
-            # ---------------------------------
-            # TRAIN / VAL DATASET (basePart)
-            # ---------------------------------
             else:
-
                 rectum_path = find_file_with_extensions(mr_folder, "mask_Rectum")
 
                 if rectum_path is None:
@@ -132,7 +112,6 @@ def build_dataset_dicts(
                     continue
 
                 for prostate_mask in prostate_masks:
-
                     name = (
                         prostate_mask.lower()
                         .replace("mask_prostate_", "")
@@ -166,23 +145,12 @@ def build_dataset_dicts(
     return all_data
 
 
-# --------------------------
-# Dataloaders
-# --------------------------
-
-
 def get_dataloaders(
     root_dir, batch_size=2, num_workers=0, dataset_type="basePart", min_annotations=1
 ):
-    """
-    Returns MONAI DataLoaders.
-    dataset_type: "basePart" -> train/val with single rectum mask
-                  "extendedPart" -> test with multiple observer masks (mean)
-    """
     all_data = build_dataset_dicts(
         root_dir, dataset_type=dataset_type, min_annotations=min_annotations
     )
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
     cache_dir = os.path.join("database", "monai_cache")
     os.makedirs(cache_dir, exist_ok=True)
@@ -191,48 +159,10 @@ def get_dataloaders(
         train_data = all_data["train"]
         val_data = all_data["val"]
 
-        # --- Training transforms ---
-        train_transforms = Compose(
-            [
-                LoadImaged(
-                    keys=["image", "prostate", "urethra", "rectum"],
-                    dtype=np.float32,
-                ),
-                EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
-                ScaleIntensityd(keys=["image"]),
-                ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
-                ResizeD(
-                    keys=["prostate", "urethra", "rectum"],
-                    spatial_size=(256, 256, 64),
-                    mode="nearest",
-                ),
-                RandFlipd(
-                    keys=["image", "prostate", "urethra", "rectum"],
-                    prob=0.5,
-                    spatial_axis=0,
-                ),
-                RandFlipd(
-                    keys=["image", "prostate", "urethra", "rectum"],
-                    prob=0.5,
-                    spatial_axis=1,
-                ),
-                RandFlipd(
-                    keys=["image", "prostate", "urethra", "rectum"],
-                    prob=0.5,
-                    spatial_axis=2,
-                ),
-                RandRotate90d(
-                    keys=["image", "prostate", "urethra", "rectum"], prob=0.5, max_k=3
-                ),
-                ConcatItemsd(
-                    keys=["prostate", "urethra", "rectum"], name="label", dim=0
-                ),
-                ToTensord(keys=["image", "label"]),
-            ]
-        )
-
-        # --- Validation transforms ---
-        val_transforms = Compose(
+        # Only deterministic transforms are cached.
+        # To add on-the-fly augmentation later: wrap PersistentDataset with a
+        # non-caching Dataset that applies RandFlipd / RandRotate90d on top.
+        base_transforms = Compose(
             [
                 LoadImaged(
                     keys=["image", "prostate", "urethra", "rectum"],
@@ -256,13 +186,13 @@ def get_dataloaders(
 
         train_ds = PersistentDataset(
             data=train_data,
-            transform=train_transforms,
+            transform=base_transforms,
             cache_dir=os.path.join(cache_dir, "train"),
         )
 
         val_ds = PersistentDataset(
             data=val_data,
-            transform=val_transforms,
+            transform=base_transforms,
             cache_dir=os.path.join(cache_dir, "val"),
         )
 
@@ -286,13 +216,7 @@ def get_dataloaders(
         return train_loader, val_loader
 
     else:
-
         class StackAnnotations(Transform):
-            """
-            Stack multiple GT masks into shape:
-            (N_annotations, C, H, W, D)
-            """
-
             def __init__(self, keys):
                 self.keys = keys
 
@@ -318,23 +242,18 @@ def get_dataloaders(
             def __call__(self, data):
                 for key in self.keys:
                     if key in data:
-                        ann = data[key]  # (N, 1, H, W, D)
-
+                        ann = data[key]
                         resized = []
                         for i in range(ann.shape[0]):
                             resized.append(self.resizer(ann[i]))
-
                         data[key] = np.stack(resized, axis=0)
-
                 return data
 
         test_data = all_data["test"]
 
         test_transforms = Compose(
             [
-                LoadImaged(
-                    keys=["image"],
-                ),
+                LoadImaged(keys=["image"]),
                 StackAnnotations(keys=["prostate", "urethra", "rectum"]),
                 EnsureChannelFirstd(keys=["image"]),
                 EnsureTyped(keys=["image"], track_meta=True),
