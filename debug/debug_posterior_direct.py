@@ -8,11 +8,12 @@ from probabilisticUNet import ProbabilisticUnet3D
 from dataloaderV2 import get_dataloaders
 import sys
 
+
 def test_posterior_prior():
     """Load model and directly inspect posterior/prior."""
 
     checkpoint_path = "checkpoints/lr1e-05_beta15.0_latent6/best_model.pth"
-    data_root = "datatbase/LUNDPROBE_TEST"
+    data_root = "database/LUNDPROBE_TEST"
 
     if not Path(checkpoint_path).exists():
         print(f"❌ Checkpoint not found: {checkpoint_path}")
@@ -32,10 +33,10 @@ def test_posterior_prior():
         num_filters=[8, 16, 32, 64, 128],
         latent_dim=6,
         no_convs_fcomb=12,
-        beta=15
+        beta=15,
     ).to(device)
 
-    model.load_state_dict(checkpoint['model_state_dict'])
+    model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     print("✓ Model loaded")
 
@@ -50,7 +51,7 @@ def test_posterior_prior():
     )
 
     print("Testing on first batch...\n")
-    print("="*80)
+    print("=" * 80)
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(val_loader):
@@ -65,12 +66,12 @@ def test_posterior_prior():
 
             # Check if posterior and prior exist
             print("Checking distributions:")
-            print("-"*80)
+            print("-" * 80)
 
-            if not hasattr(model, 'posterior_latent_space'):
+            if not hasattr(model, "posterior_latent_space"):
                 print("❌ No posterior_latent_space attribute")
                 return
-            if not hasattr(model, 'prior_latent_space'):
+            if not hasattr(model, "prior_latent_space"):
                 print("❌ No prior_latent_space attribute")
                 return
 
@@ -85,8 +86,12 @@ def test_posterior_prior():
             try:
                 post_mean = posterior.base_dist.loc
                 post_scale = posterior.base_dist.scale
-                print(f"  ✓ loc (mean): shape={post_mean.shape}, mean={post_mean.mean().item():.6f}, std={post_mean.std().item():.6f}")
-                print(f"  ✓ scale (stddev): shape={post_scale.shape}, mean={post_scale.mean().item():.6f}")
+                print(
+                    f"  ✓ loc (mean): shape={post_mean.shape}, mean={post_mean.mean().item():.6f}, std={post_mean.std().item():.6f}"
+                )
+                print(
+                    f"  ✓ scale (stddev): shape={post_scale.shape}, mean={post_scale.mean().item():.6f}"
+                )
             except AttributeError as e:
                 print(f"  ❌ Error accessing base_dist: {e}")
                 print(f"  Available attributes: {dir(posterior)}")
@@ -95,8 +100,12 @@ def test_posterior_prior():
             try:
                 prior_mean = prior.base_dist.loc
                 prior_scale = prior.base_dist.scale
-                print(f"  ✓ loc (mean): shape={prior_mean.shape}, mean={prior_mean.mean().item():.6f}, std={prior_mean.std().item():.6f}")
-                print(f"  ✓ scale (stddev): shape={prior_scale.shape}, mean={prior_scale.mean().item():.6f}")
+                print(
+                    f"  ✓ loc (mean): shape={prior_mean.shape}, mean={prior_mean.mean().item():.6f}, std={prior_mean.std().item():.6f}"
+                )
+                print(
+                    f"  ✓ scale (stddev): shape={prior_scale.shape}, mean={prior_scale.mean().item():.6f}"
+                )
             except AttributeError as e:
                 print(f"  ❌ Error accessing base_dist: {e}")
                 print(f"  Available attributes: {dir(prior)}")
@@ -105,6 +114,7 @@ def test_posterior_prior():
             print("\nKL Divergence:")
             try:
                 from torch.distributions import kl_divergence
+
                 kl = kl_divergence(posterior, prior)
                 print(f"  ✓ KL shape: {kl.shape}")
                 print(f"  ✓ KL mean: {kl.mean().item():.6f} nats")
@@ -112,9 +122,9 @@ def test_posterior_prior():
             except Exception as e:
                 print(f"  ❌ Error computing KL: {e}")
 
-            print("\n" + "="*80)
+            print("\n" + "=" * 80)
             print("DIAGNOSIS:")
-            print("="*80)
+            print("=" * 80)
 
             try:
                 post_mean = posterior.base_dist.loc
@@ -138,6 +148,7 @@ def test_posterior_prior():
 
             except Exception as e:
                 print(f"Error during diagnosis: {e}")
+
 
 if __name__ == "__main__":
     test_posterior_prior()

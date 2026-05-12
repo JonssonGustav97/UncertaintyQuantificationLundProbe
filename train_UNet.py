@@ -68,7 +68,7 @@ if __name__ == "__main__":
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     # root_dir = r"F:\dataset\LundProbe\lund-probe"
-    root_dir = "datatbase/LUNDPROBE_TEST"
+    root_dir = "database/LUNDPROBE_TEST"
 
     train_loader, val_loader = get_dataloaders(
         root_dir=root_dir,

@@ -17,8 +17,8 @@ import matplotlib.pyplot as plt
 # -----------------------------
 # Settings
 # -----------------------------
-checkpoint_path = "datatbase/models/probunet3d_epoch_500.pth"
-root_dir = "datatbase/LUNDPROBE_TEST"
+checkpoint_path = "database/models/probunet3d_epoch_500.pth"
+root_dir = "database/LUNDPROBE_TEST"
 
 num_samples = 8
 threshold = 0.5

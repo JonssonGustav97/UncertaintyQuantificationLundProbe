@@ -90,7 +90,7 @@ if __name__ == "__main__":
     grad_clip_max_norm = 1.0
 
     # root_dir = r"F:\dataset\LundProbe\lund-probe"
-    root_dir = "datatbase/LUNDPROBE_TEST"
+    root_dir = "database/LUNDPROBE_TEST"
 
     # -------------------------------------------------
     # Experiment folder
@@ -104,7 +104,6 @@ if __name__ == "__main__":
 
     metrics_path = os.path.join(metrics_dir, f"{exp_name}_metrics.csv")
     best_metrics_path = os.path.join(metrics_dir, f"{exp_name}_best_metrics.json")
-
 
     metrics_fieldnames = [
         "run_id",
@@ -265,15 +264,25 @@ if __name__ == "__main__":
                         print(f"DIAGNOSTIC OUTPUT (Epoch {epoch+1}, Batch 0)")
                         print(f"{'='*80}")
                         print(f"Logits shape: {logits.shape} (expected [B,C,D,H,W])")
-                        print(f"Target shape: {labels_single.shape} (expected [B,D,H,W])")
-                        print(f"Target classes present: {labels_single.unique().tolist()}")
-                        print(f"\nPredicted class probabilities (mean over spatial dims, first sample):")
+                        print(
+                            f"Target shape: {labels_single.shape} (expected [B,D,H,W])"
+                        )
+                        print(
+                            f"Target classes present: {labels_single.unique().tolist()}"
+                        )
+                        print(
+                            f"\nPredicted class probabilities (mean over spatial dims, first sample):"
+                        )
                         for c in range(pred_probs.size(1)):
                             prob = pred_probs[0, c].mean().item()
                             print(f"  Class {c}: {prob:.6f}")
                         pred_argmax = torch.argmax(pred_probs[0], dim=0)
-                        print(f"\nArgmax predictions in first sample: {pred_argmax.unique().tolist()}")
-                        print(f"Target labels in first sample: {labels_single[0].unique().tolist()}")
+                        print(
+                            f"\nArgmax predictions in first sample: {pred_argmax.unique().tolist()}"
+                        )
+                        print(
+                            f"Target labels in first sample: {labels_single[0].unique().tolist()}"
+                        )
                         print(f"{'='*80}\n")
 
                     update_dice_stats(
@@ -290,7 +299,6 @@ if __name__ == "__main__":
                     )
 
             val_loss /= len(val_loader.dataset)
-
 
             dice_per_class = {
                 cid: compute_dice_from_stats(dice_stats, cid) for cid in class_names
