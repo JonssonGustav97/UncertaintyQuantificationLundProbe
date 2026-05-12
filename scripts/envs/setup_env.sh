@@ -33,6 +33,7 @@ pip install tensorboard==2.20.0
 pip install tqdm==4.67.3 matplotlib==3.10.8 psutil==7.2.2
 pip install colorama==0.4.6 future==1.0.0
 pip install fsspec==2026.2.0 filelock==3.24.3
+pip install --no-cache-dir comet_ml
 
 # Done
 exit
