@@ -12,11 +12,34 @@ from monai.transforms import (
     ToTensord,
     ResizeD,
     EnsureTyped,
+    RandFlipd,
+    RandRotate90d,
 )
 from monai.transforms import Resize
 from monai.data import DataLoader
 from monai.transforms.transform import Transform, MapTransform
 from monai.data import PersistentDataset
+
+_aug_transforms = Compose(
+    [
+        RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
+        RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
+        RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
+        RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 1)),
+    ]
+)
+
+
+class _AugmentedDataset(torch.utils.data.Dataset):
+    def __init__(self, base_ds, transform):
+        self.base_ds = base_ds
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.base_ds)
+
+    def __getitem__(self, idx):
+        return self.transform(self.base_ds[idx])
 
 
 def find_file_with_extensions(folder, basename, exts=(".nii", ".nii.gz")):
@@ -159,14 +182,34 @@ def get_dataloaders(
         train_data = all_data["train"]
         val_data = all_data["val"]
 
-        # Only deterministic transforms are cached.
-        # To add on-the-fly augmentation later: wrap PersistentDataset with a
-        # non-caching Dataset that applies RandFlipd / RandRotate90d on top.
-        base_transforms = Compose(
+        train_transforms = Compose(
             [
                 LoadImaged(
-                    keys=["image", "prostate", "urethra", "rectum"],
-                    dtype=np.float32,
+                    keys=["image", "prostate", "urethra", "rectum"], dtype=np.float32
+                ),
+                EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
+                ScaleIntensityd(keys=["image"]),
+                ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
+                ResizeD(
+                    keys=["prostate", "urethra", "rectum"],
+                    spatial_size=(256, 256, 64),
+                    mode="nearest",
+                ),
+                # RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=0),
+                # RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=1),
+                # RandFlipd(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, spatial_axis=2),
+                # RandRotate90d(keys=["image", "prostate", "urethra", "rectum"], prob=0.5, max_k=3),
+                ConcatItemsd(
+                    keys=["prostate", "urethra", "rectum"], name="label", dim=0
+                ),
+                ToTensord(keys=["image", "label"]),
+            ]
+        )
+
+        val_transforms = Compose(
+            [
+                LoadImaged(
+                    keys=["image", "prostate", "urethra", "rectum"], dtype=np.float32
                 ),
                 EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
                 EnsureTyped(keys=["image"], track_meta=True),
@@ -186,13 +229,12 @@ def get_dataloaders(
 
         train_ds = PersistentDataset(
             data=train_data,
-            transform=base_transforms,
+            transform=train_transforms,
             cache_dir=os.path.join(cache_dir, "train"),
         )
-
         val_ds = PersistentDataset(
             data=val_data,
-            transform=base_transforms,
+            transform=val_transforms,
             cache_dir=os.path.join(cache_dir, "val"),
         )
 
@@ -216,6 +258,7 @@ def get_dataloaders(
         return train_loader, val_loader
 
     else:
+
         class StackAnnotations(Transform):
             def __init__(self, keys):
                 self.keys = keys
@@ -253,7 +296,9 @@ def get_dataloaders(
 
         test_transforms = Compose(
             [
-                LoadImaged(keys=["image"]),
+                LoadImaged(
+                    keys=["image"],
+                ),
                 StackAnnotations(keys=["prostate", "urethra", "rectum"]),
                 EnsureChannelFirstd(keys=["image"]),
                 EnsureTyped(keys=["image"], track_meta=True),

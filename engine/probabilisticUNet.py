@@ -5,7 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal, Independent, kl
 import numpy as np
-from engine.losses import DiceCELoss
+from engine.losses import DiceCELoss, FocalTverskyCELoss
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -297,6 +297,7 @@ class ProbabilisticUnet3D(nn.Module):
         latent_dim=6,
         no_convs_fcomb=4,
         beta=10.0,
+        class_weights=None,
     ):
         super(ProbabilisticUnet3D, self).__init__()
         self.input_channels = input_channels
@@ -307,9 +308,7 @@ class ProbabilisticUnet3D(nn.Module):
         self.no_convs_fcomb = no_convs_fcomb
         self.initializers = {"w": "he_normal", "b": "normal"}
         self.beta = beta
-        self.reconstruction_loss_fn = DiceCELoss(
-            dice_weight=1.0, bce_weight=1.0, class_weights=None
-        )
+        self.reconstruction_loss_fn = FocalTverskyCELoss()
 
         self.unet = Unet3D(
             self.input_channels,
