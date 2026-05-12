@@ -1,0 +1,56 @@
+Bootstrap: docker
+From: continuumio/miniconda3:24.7.1-0
+
+%post
+    # Install Python 3.12
+    conda install -y python=3.12
+    conda clean -a -y
+
+    # Core scientific stack
+    pip install --no-cache-dir numpy==1.26.4 scipy==1.17.1 pandas==3.0.1
+
+    # Image processing
+    pip install --no-cache-dir \
+        pillow==12.0.0 \
+        imageio==2.37.2 \
+        tifffile==2026.3.3 \
+        scikit-image==0.26.0 \
+        opencv-python-headless==4.13.0.92 \
+        nibabel==5.3.3
+
+    # ML utilities
+    pip install --no-cache-dir scikit-learn==1.8.0 joblib==1.5.3
+
+    # PyTorch 2.10 + CUDA 12.6
+    pip install --no-cache-dir \
+        torch==2.10.0+cu126 \
+        torchvision==0.25.0+cu126 \
+        --index-url https://download.pytorch.org/whl/cu126
+
+    # MONAI and batchgenerators
+    pip install --no-cache-dir monai==1.5.2
+    pip install --no-cache-dir batchgenerators==0.25.1
+
+    # Experiment tracking
+    pip install --no-cache-dir comet_ml
+
+    # Logging / visualisation
+    pip install --no-cache-dir tensorboard==2.20.0
+
+    # Utilities
+    pip install --no-cache-dir \
+        tqdm==4.67.3 \
+        matplotlib==3.10.8 \
+        psutil==7.2.2 \
+        colorama==0.4.6 \
+        future==1.0.0 \
+        fsspec==2026.2.0 \
+        filelock==3.24.3
+
+%environment
+    export PATH="/opt/conda/bin:$PATH"
+    # Project root must be mounted at /workspace when running
+    export PYTHONPATH="/workspace:$PYTHONPATH"
+
+%runscript
+    exec python "$@"
