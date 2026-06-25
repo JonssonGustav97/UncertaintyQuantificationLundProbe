@@ -1,36 +1,46 @@
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import csv
 import torch
 import numpy as np
-from monai.networks.nets import UNet
-from monai.metrics import DiceMetric
-from monai.transforms import Activations
-from engine.ValDataloader import get_dataloaders
-from scipy.optimize import linear_sum_assignment
-from tqdm import tqdm
-import csv
-from monai.metrics import HausdorffDistanceMetric, SurfaceDiceMetric
-from scipy.spatial.distance import cdist
-from engine.TTA import MONAITTAPredictor
 import matplotlib.pyplot as plt
+from monai.networks.nets import UNet
+from monai.metrics import HausdorffDistanceMetric, SurfaceDiceMetric
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist
+from tqdm import tqdm
 
-# -----------------------------
+from engine.ValDataloader import get_dataloaders
+from engine.TTA import MONAITTAPredictor
+from plot_utils import (
+    plot_case_results, plot_entropy_results,
+    plot_sample_slices_multi_organ, plot_mean_std_multi_organ,
+    plot_global_reliability, reference_crop,
+)
+
+# ---------------------------------------------------------------
 # Config
-# -----------------------------
-checkpoint_path = "database/checkpoints_Unet/unet_model.pth"
-root_dir = "database/LUNDPROBE_TEST"
-batch_size = 1
-threshold = 0.5
-num_workers = 4
-out_dir = "TTA_results"
-mc_iterations = 10
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# ---------------------------------------------------------------
+checkpoint_path = r"C:\Users\Gustav\PycharmProjects\PythonProject\scripts\checkpoints\unet_lr0.0001_batch8_dropout0.3_res2_ch16x32x64x128x256\best_model.pth"
+root_dir        = r"F:\dataset\LundProbe\lund-probe"
+batch_size      = 1
+threshold       = 0.5
+num_workers     = 0
+out_dir         = "TTA_results"
+device          = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+ORGANS = ["prostate", "urethra", "rectum"]
+# UNet convert_labels: 0=bg  1=prostate  2=rectum  3=urethra
+ORGAN_CHANNEL         = {"prostate": 1, "rectum": 2, "urethra": 3}
+SURFACE_DICE_THRESHOLDS = {"prostate": 2.0, "urethra": 1.0, "rectum": 3.0}
 
 
-def enable_dropout(model):
-    for m in model.modules():
-        if isinstance(m, torch.nn.Dropout):
-            m.train()
-
+# ---------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------
 
 def dice_3d(pred, target, eps=1e-6):
     intersection = (pred * target).sum(dim=(1, 2, 3, 4))
@@ -40,23 +50,23 @@ def dice_3d(pred, target, eps=1e-6):
 
 def compute_hd(pred, gt, spacing):
     metric = HausdorffDistanceMetric(
-        include_background=False, percentile=95, reduction="mean", distance_metric="euclidean"
+        include_background=False, percentile=95,
+        reduction="mean", distance_metric="euclidean",
     )
     metric(pred, gt, spacing=tuple(spacing.tolist()))
     return metric.aggregate().item()
 
 
-def compute_surface_dice(pred, gt, threshold):
+def compute_surface_dice(pred, gt, thr):
     metric = SurfaceDiceMetric(
-        include_background=False, class_thresholds=[threshold], reduction="mean"
+        include_background=False, class_thresholds=[thr], reduction="mean"
     )
     metric(pred, gt)
     return metric.aggregate().item()
 
 
 def dice_np(a, b, eps=1e-6):
-    intersection = np.sum(a * b)
-    return (2 * intersection + eps) / (np.sum(a) + np.sum(b) + eps)
+    return (2 * np.sum(a * b) + eps) / (np.sum(a) + np.sum(b) + eps)
 
 
 def dice_distance(a, b):
@@ -65,21 +75,21 @@ def dice_distance(a, b):
 
 def rbf_kernel(X, Y, sigma=1.0):
     dists = cdist(X, Y, metric="sqeuclidean")
-    return np.exp(-dists / (2 * sigma**2))
+    return np.exp(-dists / (2 * sigma ** 2))
 
 
 def calibration_scores(probs, targets, n_bins=15):
-    probs = probs.reshape(-1)
+    probs   = probs.reshape(-1)
     targets = targets.reshape(-1).float()
-    bins = torch.linspace(0, 1, n_bins + 1, device=probs.device)
+    bins    = torch.linspace(0, 1, n_bins + 1, device=probs.device)
     ece = 0.0
     ace = 0.0
     valid_bins = 0
     for i in range(n_bins):
         mask = (probs >= bins[i]) & (probs < bins[i + 1])
         if mask.sum() > 0:
-            bin_conf = probs[mask].mean()
-            bin_acc = targets[mask].mean()
+            bin_conf  = probs[mask].mean()
+            bin_acc   = targets[mask].mean()
             bin_error = torch.abs(bin_acc - bin_conf)
             ece += (mask.sum().float() / probs.numel()) * bin_error
             ace += bin_error
@@ -90,74 +100,41 @@ def calibration_scores(probs, targets, n_bins=15):
 
 
 def reliability_bins(probs, targets, n_bins=15):
-    if targets.dim() == 4:
-        targets = targets.unsqueeze(1)
-    probs = probs.reshape(-1).cpu()
-    targets = targets.reshape(-1).float().cpu()
-    bins = torch.linspace(0, 1, n_bins + 1)
-    xs = []
-    ys = []
+    probs   = probs.reshape(-1)
+    targets = targets.reshape(-1).float()
+    bins    = torch.linspace(0, 1, n_bins + 1)
+    xs, ys  = [], []
     for i in range(n_bins):
-        if i == n_bins - 1:
-            mask = (probs >= bins[i]) & (probs <= bins[i + 1])
-        else:
-            mask = (probs >= bins[i]) & (probs < bins[i + 1])
+        mask = (probs >= bins[i]) & (probs < bins[i + 1])
         if mask.sum() > 0:
             xs.append(probs[mask].mean().item())
             ys.append(targets[mask].mean().item())
     return xs, ys
 
 
-def plot_global_reliability(stats_p, stats_u, stats_r, save_path):
-    plt.figure(figsize=(8, 8))
-    plt.plot([0, 1], [0, 1], "--", color="black", linewidth=2, label="Perfect Calibration")
-    plt.plot(stats_p[0], stats_p[1], marker="o", linewidth=2, label="Prostate")
-    plt.plot(stats_u[0], stats_u[1], marker="s", linewidth=2, label="Urethra")
-    plt.plot(stats_r[0], stats_r[1], marker="^", linewidth=2, label="Rectum")
-    plt.xlabel("Mean Predicted Probability")
-    plt.ylabel("Observed Frequency")
-    plt.title("Global Reliability Diagram")
-    plt.xlim(0, 1)
-    plt.ylim(0, 1)
-    plt.grid(True, alpha=0.3)
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300)
-    plt.close()
-
-
 def ncc_3d(pred, target, eps=1e-8):
-    if pred.dim() == 5:
-        pred = pred.reshape(-1)
-        target = target.reshape(-1)
-    else:
-        pred = pred.flatten()
-        target = target.flatten()
-    pred = pred - pred.mean()
+    pred   = pred.reshape(-1).float()
+    target = target.reshape(-1).float()
+    pred   = pred - pred.mean()
     target = target - target.mean()
-    numerator = torch.sum(pred * target)
-    denominator = torch.sqrt(torch.sum(pred**2) * torch.sum(target**2) + eps)
-    return (numerator / denominator).item()
+    num    = torch.sum(pred * target)
+    denom  = torch.sqrt(torch.sum(pred ** 2) * torch.sum(target ** 2) + eps)
+    return (num / denom).item()
 
 
 def generalized_energy_distance(preds, gts):
-    d_sy = np.mean([dice_distance(p, g) for p in preds for g in gts])
-    d_ss = np.mean([
-        dice_distance(preds[i], preds[j])
-        for i in range(len(preds)) for j in range(len(preds)) if i != j
-    ])
-    d_yy = np.mean([
-        dice_distance(gts[i], gts[j])
-        for i in range(len(gts)) for j in range(len(gts)) if i != j
-    ])
+    d_sy     = np.mean([dice_distance(p, g) for p in preds for g in gts])
+    pairs_ss = [dice_distance(preds[i], preds[j])
+                for i in range(len(preds)) for j in range(len(preds)) if i != j]
+    d_ss     = np.mean(pairs_ss) if pairs_ss else 0.0
+    pairs_yy = [dice_distance(gts[i], gts[j])
+                for i in range(len(gts)) for j in range(len(gts)) if i != j]
+    d_yy     = np.mean(pairs_yy) if pairs_yy else 0.0
     return 2 * d_sy - d_ss - d_yy
 
 
 def hungarian_matching(preds, gts):
-    cost = np.zeros((len(preds), len(gts)))
-    for i, p in enumerate(preds):
-        for j, g in enumerate(gts):
-            cost[i, j] = dice_distance(p, g)
+    cost = np.array([[dice_distance(p, g) for g in gts] for p in preds])
     row_ind, col_ind = linear_sum_assignment(cost)
     return cost[row_ind, col_ind].mean()
 
@@ -165,201 +142,236 @@ def hungarian_matching(preds, gts):
 def maximum_mean_discrepancy(X, Y):
     X_flat = np.array([x.flatten() for x in X])
     Y_flat = np.array([y.flatten() for y in Y])
-    dists = cdist(X_flat, Y_flat, "sqeuclidean")
-    sigma = np.median(dists)
-    Kxx = rbf_kernel(X_flat, X_flat, sigma)
-    Kyy = rbf_kernel(Y_flat, Y_flat, sigma)
-    Kxy = rbf_kernel(X_flat, Y_flat, sigma)
-    n = X_flat.shape[0]
-    m = Y_flat.shape[0]
+    n, m   = X_flat.shape[0], Y_flat.shape[0]
+    dists  = cdist(X_flat, Y_flat, "sqeuclidean")
+    sigma  = np.median(dists) if np.median(dists) > 0 else 1.0
+    Kxx    = rbf_kernel(X_flat, X_flat, sigma)
+    Kyy    = rbf_kernel(Y_flat, Y_flat, sigma)
+    Kxy    = rbf_kernel(X_flat, Y_flat, sigma)
     return (
-        (Kxx.sum() - np.trace(Kxx)) / (n * (n - 1))
-        + (Kyy.sum() - np.trace(Kyy)) / (m * (m - 1))
+        (Kxx.sum() - np.trace(Kxx)) / max(n * (n - 1), 1)
+        + (Kyy.sum() - np.trace(Kyy)) / max(m * (m - 1), 1)
         - 2 * Kxy.mean()
     )
 
 
-def plot_tta_slices(samples, title, case_id, class_name):
-    n = len(samples)
-    z = samples[0].shape[-1] // 2
-    cols = min(n, 6)
-    plt.figure(figsize=(15, 3))
-    for i in range(cols):
-        plt.subplot(1, cols, i + 1)
-        plt.imshow(samples[i][:, :, z], cmap="gray")
-        plt.axis("off")
-        plt.title(f"T{i}")
-    plt.suptitle(f"{title} | {class_name} | {case_id}")
-    plt.tight_layout()
-    plt.show()
+def entropy_map(prob_map, eps=1e-8):
+    if prob_map.dim() == 4:
+        prob_map = prob_map.squeeze(0)
+    return -(
+        prob_map * torch.log(prob_map + eps)
+        + (1 - prob_map) * torch.log(1 - prob_map + eps)
+    )
 
 
-# -----------------------------
+
+
+# ---------------------------------------------------------------
 # Load model
-# -----------------------------
+# ---------------------------------------------------------------
 model = UNet(
     spatial_dims=3,
     in_channels=1,
     out_channels=4,
     channels=(16, 32, 64, 128, 256),
     strides=(2, 2, 2, 2),
-    num_res_units=3,
+    num_res_units=2,
     dropout=0.3,
     act="relu",
     norm="batch",
 )
 
-with torch.serialization.safe_globals([UNet]):
-    model = torch.load(checkpoint_path, map_location=device, weights_only=False)
-
+checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+model.load_state_dict(checkpoint["model_state_dict"])
+model.to(device)
 model.eval()
-predictor = MONAITTAPredictor(model, device=device)
-softmax = Activations(softmax=True, dim=1)
 
-# -----------------------------
+predictor = MONAITTAPredictor(model, device=device)
+
+# ---------------------------------------------------------------
 # Load data
-# -----------------------------
-test_loader = get_dataloaders(root_dir=root_dir, batch_size=batch_size, dataset_type="basePart")
-dice_metric = DiceMetric(include_background=False, reduction="mean")
+# ---------------------------------------------------------------
+test_loader = get_dataloaders(
+    root_dir=root_dir,
+    batch_size=batch_size,
+    num_workers=num_workers,
+    dataset_type="basePart",
+)
 os.makedirs(out_dir, exist_ok=True)
 
-all_probs_p, all_targets_p = [], []
-all_probs_u, all_targets_u = [], []
-all_probs_r, all_targets_r = [], []
-all_results = []
+all_results   = []
+accum_probs   = {o: [] for o in ORGANS}
+accum_targets = {o: [] for o in ORGANS}
 
-for case_idx, batch_data in enumerate(tqdm(test_loader, desc="Evaluating")):
-    inputs = batch_data["image"].to(device)
-    meta = batch_data["image"].meta
-    pixdim = meta["pixdim"]
-    spacing = pixdim[0, 1:4].cpu().numpy().astype(np.float32)
-    gt_prostate = batch_data["prostate"].to(device)
-    gt_urethra = batch_data["urethra"].to(device)
-    gt_prostate = gt_prostate - gt_urethra
-    gt_rectum = batch_data["rectum"].to(device)
-    input_tensor = inputs.clone()
-    B = inputs.shape[0]
+# ---------------------------------------------------------------
+# Main evaluation loop
+# ---------------------------------------------------------------
+for case_idx, batch_data in enumerate(tqdm(test_loader, desc="Evaluating TTA")):
+    images = batch_data["image"].to(device)
+    B      = images.shape[0]
+
+    try:
+        spacing = batch_data["image"].meta["pixdim"][0, 1:4].cpu().numpy().astype(np.float32)
+    except (KeyError, AttributeError):
+        spacing = np.array([1.0, 1.0, 3.0], dtype=np.float32)
+
+    gt_raw = {
+        "prostate": batch_data["prostate"].to(device),
+        "urethra":  batch_data["urethra"].to(device),
+        "rectum":   batch_data["rectum"].to(device),
+    }
+
+    # Per-annotator urethra subtraction for prostate GT
+    prostate_adj = (gt_raw["prostate"] - gt_raw["urethra"]).clamp(min=0)
+
+    gt_mean = {o: gt_raw[o].mean(dim=1) for o in ORGANS}   # (B, 1, H, W, D)
+    gt_mean["prostate"] = prostate_adj.mean(dim=1)
+    gt_bin  = {o: (gt_mean[o] >= threshold).float() for o in ORGANS}
 
     with torch.no_grad():
-        tta_preds = predictor.predict(input_tensor)
-
-    tta_preds = torch.from_numpy(np.stack(tta_preds, axis=0)).to(device) if isinstance(tta_preds, list) else tta_preds.to(device)
-
-    mean_pred = tta_preds.mean(dim=0)
-    pred_prostate = mean_pred[:, 1:2]
-    pred_urethra = mean_pred[:, 2:3]
-    pred_rectum = mean_pred[:, 3:4]
-
-    gt_prostate_mean = gt_prostate.mean(dim=1, keepdim=False)
-    gt_urethra_mean = gt_urethra.mean(dim=1, keepdim=False)
-    gt_rectum_mean = gt_rectum.mean(dim=1, keepdim=False)
-
-    all_probs_p.append(pred_prostate.detach().cpu())
-    all_targets_p.append(gt_prostate_mean.detach().cpu())
-    all_probs_u.append(pred_urethra.detach().cpu())
-    all_targets_u.append(gt_urethra_mean.detach().cpu())
-    all_probs_r.append(pred_rectum.detach().cpu())
-    all_targets_r.append(gt_rectum_mean.detach().cpu())
-
-    ece_p, ace_p = calibration_scores(pred_prostate, gt_prostate_mean)
-    ece_u, ace_u = calibration_scores(pred_urethra, gt_urethra_mean)
-    ece_r, ace_r = calibration_scores(pred_rectum, gt_rectum_mean)
-
-    ncc_prob_p = ncc_3d(pred_prostate, gt_prostate_mean)
-    ncc_prob_u = ncc_3d(pred_urethra, gt_urethra_mean)
-    ncc_prob_r = ncc_3d(pred_rectum, gt_rectum_mean)
-
-    pred_prostate_bin = (pred_prostate > threshold).float()
-    pred_urethra_bin = (pred_urethra > threshold).float()
-    pred_rectum_bin = (pred_rectum > threshold).float()
-    gt_prostate_bin = (gt_prostate_mean > threshold).float()
-    gt_urethra_bin = (gt_urethra_mean > threshold).float()
-    gt_rectum_bin = (gt_rectum_mean > threshold).float()
-
-    sd_p = compute_surface_dice(pred_prostate_bin, gt_prostate_bin, 2.0)
-    sd_u = compute_surface_dice(pred_urethra_bin, gt_urethra_bin, 1.0)
-    sd_r = compute_surface_dice(pred_rectum_bin, gt_rectum_bin, 3.0)
-
-    hd_p = compute_hd(pred_prostate_bin, gt_prostate_bin, spacing)
-    hd_u = compute_hd(pred_urethra_bin, gt_urethra_bin, spacing)
-    hd_r = compute_hd(pred_rectum_bin, gt_rectum_bin, spacing)
-
-    dice_p = dice_3d(pred_prostate_bin, gt_prostate_bin).item()
-    dice_u = dice_3d(pred_urethra_bin, gt_urethra_bin).item()
-    dice_r = dice_3d(pred_rectum_bin, gt_rectum_bin).item()
+        tta_preds = predictor.predict(images)   # (N_TTA, B, C, H, W, D) on CPU
+    tta_preds = tta_preds.to(device)
+    N_TTA = tta_preds.shape[0]
 
     for b in range(B):
-        gt_p = gt_prostate[b]
-        gt_u = gt_urethra[b]
-        gt_r = gt_rectum[b]
+        case_name = f"case_{case_idx}_b{b}"
+        img_np    = images[b, 0].cpu().numpy()
+        row       = {"case": case_name}
 
-        gt_samples_p = [gt_p[g, 0].cpu().numpy() for g in range(gt_p.shape[0])]
-        gt_samples_u = [gt_u[g, 0].cpu().numpy() for g in range(gt_u.shape[0])]
-        gt_samples_r = [gt_r[g, 0].cpu().numpy() for g in range(gt_r.shape[0])]
+        organ_samples_pred = {}
+        organ_samples_gt   = {}
+        organ_mean_std     = {}
+        for organ in ORGANS:
+            ch = ORGAN_CHANNEL[organ]
 
-        pred_samples_p = [tta_preds[s, b][1].cpu().numpy() for s in range(tta_preds.shape[0])]
-        pred_samples_u = [tta_preds[s, b][2].cpu().numpy() for s in range(tta_preds.shape[0])]
-        pred_samples_r = [tta_preds[s, b][3].cpu().numpy() for s in range(tta_preds.shape[0])]
+            # --- predictions ---
+            samples_tensor = tta_preds[:, b, ch]               # (N_TTA, H, W, D)
+            pred_samples   = [samples_tensor[s].cpu().numpy() for s in range(N_TTA)]
+            pred_mean_b    = samples_tensor.mean(dim=0).unsqueeze(0).unsqueeze(0)  # (1,1,H,W,D)
+            pred_std_b     = samples_tensor.std(dim=0).cpu().numpy()              # (H,W,D)
 
-        if case_idx < 2:
-            plot_tta_slices(pred_samples_p, "TTA Prostate", case_idx, "prostate")
-            plot_tta_slices(pred_samples_u, "TTA Urethra", case_idx, "urethra")
-            plot_tta_slices(pred_samples_r, "TTA Rectum", case_idx, "rectum")
+            # --- ground truth ---
+            gt_mean_b = gt_mean[organ][b:b+1]          # (1, 1, H, W, D)
+            gt_bin_b  = gt_bin[organ][b:b+1]           # (1, 1, H, W, D)
+            pred_bin_b = (pred_mean_b >= threshold).float()
 
-        all_results.append({
-            "case": f"case_{case_idx}_batch_{b}",
-            "dice_prostate": dice_p, "dice_urethra": dice_u, "dice_rectum": dice_r,
-            "ece_prostate": float(ece_p), "ace_prostate": float(ace_p),
-            "ece_urethra": float(ece_u), "ace_urethra": float(ace_u),
-            "ece_rectum": float(ece_r), "ace_rectum": float(ace_r),
-            "ged_prostate": generalized_energy_distance(pred_samples_p, gt_samples_p),
-            "ged_urethra": generalized_energy_distance(pred_samples_u, gt_samples_u),
-            "ged_rectum": generalized_energy_distance(pred_samples_r, gt_samples_r),
-            "mmd_prostate": maximum_mean_discrepancy(pred_samples_p, gt_samples_p),
-            "mmd_urethra": maximum_mean_discrepancy(pred_samples_u, gt_samples_u),
-            "mmd_rectum": maximum_mean_discrepancy(pred_samples_r, gt_samples_r),
-            "hm_prostate": hungarian_matching(pred_samples_p, gt_samples_p),
-            "hm_urethra": hungarian_matching(pred_samples_u, gt_samples_u),
-            "hm_rectum": hungarian_matching(pred_samples_r, gt_samples_r),
-            "NCC_prostate": ncc_prob_p, "NCC_urethra": ncc_prob_u, "NCC_rectum": ncc_prob_r,
-            "hd_prostate": hd_p, "hd_urethra": hd_u, "hd_rectum": hd_r,
-            "surface_dice_prostate": sd_p, "surface_dice_urethra": sd_u, "surface_dice_rectum": sd_r,
-        })
+            if organ == "prostate":
+                gt_obs = [
+                    np.clip(
+                        gt_raw["prostate"][b, g, 0].cpu().numpy()
+                        - gt_raw["urethra"][b, g, 0].cpu().numpy(),
+                        0, 1,
+                    )
+                    for g in range(gt_raw["prostate"].shape[1])
+                ]
+                gt_std_np = prostate_adj[b, :, 0].float().std(dim=0).cpu().numpy()
+            else:
+                gt_obs    = [gt_raw[organ][b, g, 0].cpu().numpy()
+                             for g in range(gt_raw[organ].shape[1])]
+                gt_std_np = gt_raw[organ][b, :, 0].float().std(dim=0).cpu().numpy()
+
+            gt_mean_np = gt_mean[organ][b, 0].cpu().numpy()
+            mean_np    = pred_mean_b[0, 0].cpu().numpy()
+
+            # --- scalar metrics ---
+            row[f"dice_{organ}"]         = dice_3d(pred_bin_b, gt_bin_b).item()
+            row[f"hd_{organ}"]           = compute_hd(pred_bin_b, gt_bin_b, spacing)
+            row[f"surface_dice_{organ}"] = compute_surface_dice(
+                pred_bin_b, gt_bin_b, SURFACE_DICE_THRESHOLDS[organ]
+            )
+            ece, ace = calibration_scores(pred_mean_b.squeeze(), gt_mean_b.squeeze())
+            row[f"ece_{organ}"] = ece
+            row[f"ace_{organ}"] = ace
+            row[f"NCC_{organ}"] = ncc_3d(pred_mean_b, gt_mean_b)
+            row[f"ged_{organ}"] = generalized_energy_distance(pred_samples, gt_obs)
+            row[f"mmd_{organ}"] = maximum_mean_discrepancy(pred_samples, gt_obs)
+            row[f"hm_{organ}"]  = hungarian_matching(pred_samples, gt_obs)
+
+            # --- shared z + crop from GT so all plots use identical window ---
+            z_ref, crop_ref = reference_crop(gt_mean_np)
+
+            plot_case_results(
+                img_np,
+                gt_bin_b[0, 0].cpu().numpy(),
+                pred_bin_b[0, 0].cpu().numpy(),
+                organ, case_name,
+                os.path.join(out_dir, "plots"),
+                z=z_ref, crop=crop_ref,
+            )
+            plot_entropy_results(
+                img_np,
+                entropy_map(pred_mean_b[0, 0]).cpu().numpy() / np.log(2),
+                entropy_map(gt_mean_b[0, 0]).cpu().numpy() / np.log(2),
+                case_name, organ,
+                os.path.join(out_dir, "entropy_plots"),
+                title_prefix="TTA ",
+                z=z_ref, crop=crop_ref,
+            )
+            organ_samples_pred[organ] = {"samples": pred_samples, "z": z_ref, "crop": crop_ref}
+            organ_samples_gt[organ]   = {"samples": gt_obs,       "z": z_ref, "crop": crop_ref}
+            organ_mean_std[organ] = {
+                "mean_np": mean_np, "std_np": pred_std_b,
+                "gt_mean_np": gt_mean_np, "gt_std_np": gt_std_np,
+                "z": z_ref, "crop": crop_ref,
+            }
+
+            accum_probs[organ].append(pred_mean_b.cpu())
+            accum_targets[organ].append(gt_mean_b.cpu())
+
+        plot_sample_slices_multi_organ(
+            img_np, organ_samples_pred, case_name,
+            os.path.join(out_dir, "sample_slices"),
+            sample_label_prefix="T",
+        )
+        plot_sample_slices_multi_organ(
+            img_np, organ_samples_gt, case_name,
+            os.path.join(out_dir, "sample_slices_gt"),
+            sample_label_prefix="A",
+        )
+        plot_mean_std_multi_organ(
+            organ_mean_std, case_name,
+            os.path.join(out_dir, "mean_std_plots"),
+        )
+        all_results.append(row)
+
+# ---------------------------------------------------------------
+# Save CSV
+# ---------------------------------------------------------------
+fieldnames = ["case"]
+for o in ORGANS:
+    fieldnames += [
+        f"dice_{o}", f"hd_{o}", f"surface_dice_{o}",
+        f"ece_{o}", f"ace_{o}", f"NCC_{o}",
+        f"ged_{o}", f"mmd_{o}", f"hm_{o}",
+    ]
 
 csv_path = os.path.join(out_dir, "eval_results.csv")
-fieldnames = [
-    "case", "dice_prostate", "dice_urethra", "dice_rectum",
-    "ece_prostate", "ace_prostate", "ece_urethra", "ace_urethra", "ece_rectum", "ace_rectum",
-    "ged_prostate", "ged_urethra", "ged_rectum",
-    "mmd_prostate", "mmd_urethra", "mmd_rectum",
-    "hm_prostate", "hm_urethra", "hm_rectum",
-    "NCC_prostate", "NCC_urethra", "NCC_rectum",
-    "hd_prostate", "hd_urethra", "hd_rectum",
-    "surface_dice_prostate", "surface_dice_urethra", "surface_dice_rectum",
-]
 with open(csv_path, "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=fieldnames)
+    writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(all_results)
 
-all_probs_p = torch.cat(all_probs_p, dim=0)
-all_targets_p = torch.cat(all_targets_p, dim=0)
-all_probs_u = torch.cat(all_probs_u, dim=0)
-all_targets_u = torch.cat(all_targets_u, dim=0)
-all_probs_r = torch.cat(all_probs_r, dim=0)
-all_targets_r = torch.cat(all_targets_r, dim=0)
+# ---------------------------------------------------------------
+# Global reliability diagram
+# ---------------------------------------------------------------
+stats_dict = {}
+for organ in ORGANS:
+    if accum_probs[organ]:
+        all_p = torch.cat(accum_probs[organ],   dim=0)
+        all_t = torch.cat(accum_targets[organ], dim=0)
+        stats_dict[organ] = reliability_bins(all_p, all_t)
 
-stats_p = reliability_bins(all_probs_p, all_targets_p, n_bins=15)
-stats_u = reliability_bins(all_probs_u, all_targets_u, n_bins=15)
-stats_r = reliability_bins(all_probs_r, all_targets_r, n_bins=15)
-plot_global_reliability(stats_p, stats_u, stats_r, os.path.join(out_dir, "global_reliability.png"))
-print("Saved reliability diagram:", os.path.join(out_dir, "global_reliability.png"))
+plot_global_reliability(stats_dict, os.path.join(out_dir, "global_reliability.png"),
+                        panel_label="C")
+print("Saved global reliability diagram.")
 
-dice_p = [r["dice_prostate"] for r in all_results]
-dice_u = [r["dice_urethra"] for r in all_results]
-dice_r = [r["dice_rectum"] for r in all_results]
-print("Cases:", len(all_results))
-print("Mean Dice Prostate:", np.mean(dice_p))
-print("Mean Dice Urethra:", np.mean(dice_u))
-print("Mean Dice Rectum:", np.mean(dice_r))
-print("Results saved to:", csv_path)
+# ---------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------
+print(f"\nCases evaluated: {len(all_results)}")
+for organ in ORGANS:
+    vals = [r[f"dice_{organ}"] for r in all_results if f"dice_{organ}" in r]
+    if vals:
+        print(f"Mean Dice {organ:10s}: {np.mean(vals):.4f}  ±  {np.std(vals):.4f}")
+
+print(f"\nResults saved to: {csv_path}")

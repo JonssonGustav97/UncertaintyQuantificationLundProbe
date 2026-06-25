@@ -14,7 +14,7 @@ from engine.probabilisticUNet import ProbabilisticUnet3D
 # -----------------------------
 # Settings
 # -----------------------------
-checkpoint_path = "database/models/probunet3d_epoch_500.pth"
+checkpoint_path = r"C:\Users\Gustav\PycharmProjects\PythonProject\scripts\checkpoints\lr0.0001_beta1.0_latent12/best_model.pth"
 root_dir = "database/LUNDPROBE_TEST"
 
 num_samples = 8
@@ -106,11 +106,10 @@ def plot_global_reliability(p_stats, u_stats, r_stats, save_path):
     plt.plot(r_stats[0], r_stats[1], marker="^", linewidth=2, label="Rectum")
     plt.xlabel("Mean Predicted Probability")
     plt.ylabel("Observed Frequency")
-    plt.title("Global Reliability Diagram")
     plt.xlim(0, 1)
     plt.ylim(0, 1)
     plt.grid(True, alpha=0.3)
-    plt.legend()
+    plt.legend(fontsize=20)
     plt.tight_layout()
     plt.savefig(save_path, dpi=300)
     plt.close()
@@ -224,10 +223,10 @@ test_loader = get_dataloaders(root_dir=root_dir, batch_size=batch_size, dataset_
 model = ProbabilisticUnet3D(
     input_channels=1,
     num_classes=4,
-    num_filters=[32, 64, 128, 192],
-    latent_dim=6,
-    no_convs_fcomb=4,
-    beta=5.0,
+    num_filters=[8, 16, 32, 64, 128],
+    latent_dim=12,
+    no_convs_fcomb=12,
+    beta=1
 ).to(device)
 
 checkpoint = torch.load(checkpoint_path, map_location=device)

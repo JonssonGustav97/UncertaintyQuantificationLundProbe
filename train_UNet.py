@@ -1,186 +1,310 @@
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import argparse
+import csv
+import json
 import torch
-
-from torch.utils.tensorboard import SummaryWriter
-import gc
-from monai.config import print_config
-from monai.transforms import Activations
+import torch.optim as optim
+from tqdm import tqdm
 from monai.networks.nets import UNet
-from monai.metrics import DiceMetric
+from monai.losses import DiceCELoss
+from comet_ml import Experiment
 
-from engine.dataloaderV2 import get_dataloaders
-from engine.losses import DiceCELoss
-from engine.label_utils import convert_labels
-
-verbose = True
+from dataloaderV2 import get_dataloaders
 
 
-def compute_dice_from_stats(stats, class_id, eps=1e-6):
-    intersection = stats[class_id]["intersection"]
-    denominator = stats[class_id]["denominator"]
-    return (2.0 * intersection + eps) / (denominator + eps)
+# -------------------------------------------------
+# Label conversion  (matches train_multiclass_ProbUnet.py)
+# 0=background  1=prostate (minus urethra)  2=rectum  3=urethra
+# -------------------------------------------------
+
+def convert_labels(labels):
+    """
+    Input : (B, 3, H, W, D) float  — channels [prostate, urethra, rectum]
+    Output: (B, 1, H, W, D) long   — 0=bg 1=prostate 2=rectum 3=urethra
+    Prostate channel has urethra voxels carved out before assignment.
+    """
+    prostate = labels[:, 0:1] > 0
+    urethra  = labels[:, 1:2] > 0
+    rectum   = labels[:, 2:3] > 0
+
+    prostate = prostate & (~urethra)   # prostate = prostate - urethra
+
+    out = torch.zeros_like(labels[:, 0:1], dtype=torch.long)
+    out[prostate] = 1
+    out[rectum]   = 2
+    out[urethra]  = 3
+    return out
 
 
-def update_dice_stats(stats, pred, target, class_ids):
-    for class_id in class_ids:
-        pred_mask = pred == class_id
-        target_mask = target == class_id
-        stats[class_id]["intersection"] += (pred_mask & target_mask).sum().item()
-        stats[class_id]["denominator"] += (
-            pred_mask.sum().item() + target_mask.sum().item()
-        )
+# -------------------------------------------------
+# Dice helpers
+# -------------------------------------------------
 
+CLASS_IDS  = {1: "prostate", 2: "rectum", 3: "urethra"}
+
+
+def update_dice_stats(stats, pred, target):
+    for cid in CLASS_IDS:
+        pm = (pred == cid)
+        tm = (target == cid)
+        stats[cid]["intersection"] += (pm & tm).sum().item()
+        stats[cid]["denominator"]  += pm.sum().item() + tm.sum().item()
+
+
+def dice_from_stats(stats, eps=1e-6):
+    return {
+        name: (2.0 * stats[cid]["intersection"] + eps) / (stats[cid]["denominator"] + eps)
+        for cid, name in CLASS_IDS.items()
+    }
+
+
+def empty_stats():
+    return {cid: {"intersection": 0.0, "denominator": 0.0} for cid in CLASS_IDS}
+
+
+# -------------------------------------------------
+# CSV helper
+# -------------------------------------------------
+
+def append_metrics_row(path, row, fieldnames):
+    exists = os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        if not exists:
+            w.writeheader()
+        w.writerow(row)
+
+
+# -------------------------------------------------
+# Main
+# -------------------------------------------------
 
 if __name__ == "__main__":
-    checkpoint_path = None
-    learning_rate = 2e-4
-    batch_size = 4
-    num_epochs = 500
-    save_interval = 5
-    verbose = True
-    torch.manual_seed(42)
-    num_workers = 8
 
-    if verbose:
-        print_config()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lr",            type=float, default=2e-4)
+    parser.add_argument("--batch",         type=int,   default=2)
+    parser.add_argument("--epochs",        type=int,   default=500)
+    parser.add_argument("--patience",      type=int,   default=30)
+    parser.add_argument("--dropout",       type=float, default=0.3)
+    parser.add_argument("--num_res_units", type=int,   default=2)
+    parser.add_argument("--channels",      type=str,   default="16,32,64,128,256",
+                        help="Comma-separated UNet channel sizes, e.g. 16,32,64,128,256")
+    parser.add_argument("--run_id",        type=str,   default=None)
+    parser.add_argument("--metrics_dir",   type=str,   default=None)
+    parser.add_argument("--root_dir",      type=str,
+                        default=r"F:\dataset\LundProbe\lund-probe")
+    args = parser.parse_args()
 
-    checkpoint_dir = "database/checkpoints_Unet"
+    channels = tuple(int(c.strip()) for c in args.channels.split(","))
+    strides  = (2,) * (len(channels) - 1)
+    ch_str   = "x".join(str(c) for c in channels)
+
+    exp_name = (
+        f"unet_lr{args.lr}_batch{args.batch}"
+        f"_dropout{args.dropout}_res{args.num_res_units}_ch{ch_str}"
+    )
+    checkpoint_dir = os.path.join("checkpoints", exp_name)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    root_dir = "database/LUNDPROBE_TEST"
+    metrics_dir = args.metrics_dir or checkpoint_dir
+    os.makedirs(metrics_dir, exist_ok=True)
+    metrics_path      = os.path.join(metrics_dir, f"{exp_name}_metrics.csv")
+    best_metrics_path = os.path.join(metrics_dir, f"{exp_name}_best_metrics.json")
 
+    # -------------------------------------------------
+    # Comet
+    # -------------------------------------------------
+    experiment = Experiment(
+        api_key=os.getenv("COMET_API_KEY"),
+        project_name=os.getenv("COMET_PROJECT_NAME"),
+        workspace=os.getenv("COMET_WORKSPACE"),
+    )
+    print("COMET:", experiment.url)
+    experiment.set_name(args.run_id or exp_name)
+    experiment.log_parameters({
+        "lr":            args.lr,
+        "batch":         args.batch,
+        "dropout":       args.dropout,
+        "num_res_units": args.num_res_units,
+        "channels":      args.channels,
+        "epochs":        args.epochs,
+        "patience":      args.patience,
+    })
+
+    # -------------------------------------------------
+    # Data
+    # -------------------------------------------------
     train_loader, val_loader = get_dataloaders(
-        root_dir=root_dir,
-        batch_size=batch_size,
-        num_workers=num_workers,
+        root_dir=args.root_dir,
+        batch_size=args.batch,
+        num_workers=8,
         dataset_type="basePart",
         min_annotations=1,
+        target_class=None,   # multiclass: returns 3-channel label
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    # -------------------------------------------------
+    # Model
+    # -------------------------------------------------
     model = UNet(
         spatial_dims=3,
         in_channels=1,
-        out_channels=4,
-        channels=(16, 32, 64, 128, 256),
-        strides=(2, 2, 2, 2),
-        num_res_units=3,
-        dropout=0.3,
+        out_channels=4,          # 0=bg 1=prostate 2=rectum 3=urethra
+        channels=channels,
+        strides=strides,
+        num_res_units=args.num_res_units,
+        dropout=args.dropout,
         act="relu",
         norm="batch",
     ).to(device)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-    criterion = DiceCELoss(dice_weight=1.0, bce_weight=1.0)
+    optimizer = optim.Adam(model.parameters(), lr=args.lr)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-7
+    )
+    criterion = DiceCELoss(
+        include_background=False,
+        to_onehot_y=True,
+        softmax=True,
+        reduction="mean",
+    )
 
-    if checkpoint_path:
-        print(f"Loading checkpoint from {checkpoint_path}")
-        checkpoint = torch.load(checkpoint_path)
-        model.load_state_dict(checkpoint["model_state_dict"])
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        start_epoch = checkpoint["epoch"] + 1
-        print(f"Resuming training from epoch {start_epoch}")
-    else:
-        start_epoch = 0
+    fieldnames = [
+        "run_id", "experiment", "epoch",
+        "lr", "batch", "dropout", "num_res_units", "channels",
+        "train_loss", "val_loss",
+        "dice_prostate", "dice_rectum", "dice_urethra",
+        "is_best",
+    ]
 
-    model.train()
+    best_val_loss = float("inf")
+    no_improve    = 0
+    global_step   = 0
 
-    writer = SummaryWriter(log_dir=checkpoint_dir)
-    class_names = {1: "prostate", 2: "urethra", 3: "rectum"}
-    softmax_activation = Activations(softmax=True, dim=1)
+    # -------------------------------------------------
+    # Training loop
+    # -------------------------------------------------
+    try:
+        for epoch in range(args.epochs):
 
-    for epoch in range(start_epoch, num_epochs):
-        model.train()
-        epoch_loss = 0
-        scaler = torch.cuda.amp.GradScaler()
+            # ---- TRAIN ----
+            model.train()
+            train_loss = 0.0
+            pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs} [Train]")
+            for batch in pbar:
+                images        = batch["image"].to(device, non_blocking=True)
+                labels        = batch["label"].to(device, non_blocking=True)
+                labels_single = convert_labels(labels)
 
-        for step, batch_data in enumerate(train_loader):
-            inputs = batch_data["image"].to(device)
-            labels = batch_data["label"].to(device)
-            labels_single = convert_labels(labels)
+                optimizer.zero_grad(set_to_none=True)
+                outputs = model(images)
+                loss    = criterion(outputs, labels_single)
+                loss.backward()
+                optimizer.step()
 
-            optimizer.zero_grad()
+                train_loss  += loss.item() * images.size(0)
+                experiment.log_metric("train_batch_loss", loss.item(), step=global_step)
+                global_step += 1
+                pbar.set_postfix({"loss": f"{loss.item():.4f}"})
 
-            with torch.cuda.amp.autocast():
-                outputs = model(inputs)
-                _, _, loss = criterion(outputs, labels_single)
+            train_loss /= len(train_loader.dataset)
 
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-
-            epoch_loss += loss.item()
-
+            # ---- VAL ----
+            model.eval()
+            val_loss   = 0.0
+            stats      = empty_stats()
             with torch.no_grad():
-                step_dice_stats = {
-                    class_id: {"intersection": 0.0, "denominator": 0.0}
-                    for class_id in class_names
-                }
-                preds_train = torch.argmax(outputs.detach(), dim=1, keepdim=True)
-                update_dice_stats(step_dice_stats, preds_train, labels_single, class_names.keys())
-                step_dice = {
-                    class_id: compute_dice_from_stats(step_dice_stats, class_id)
-                    for class_id in class_names
-                }
+                for batch in tqdm(val_loader, desc=f"Epoch {epoch+1}/{args.epochs} [Val]"):
+                    images        = batch["image"].to(device, non_blocking=True)
+                    labels        = batch["label"].to(device, non_blocking=True)
+                    labels_single = convert_labels(labels)
+
+                    outputs = model(images)
+                    loss    = criterion(outputs, labels_single)
+                    val_loss += loss.item() * images.size(0)
+
+                    preds = torch.argmax(outputs, dim=1, keepdim=True)
+                    update_dice_stats(stats, preds, labels_single)
+
+            val_loss /= len(val_loader.dataset)
+            scheduler.step(val_loss)
+
+            dice = dice_from_stats(stats)
+
+            experiment.log_metrics({
+                "train_loss":    train_loss,
+                "val_loss":      val_loss,
+                "dice_prostate": dice["prostate"],
+                "dice_rectum":   dice["rectum"],
+                "dice_urethra":  dice["urethra"],
+                "learning_rate": optimizer.param_groups[0]["lr"],
+            }, step=epoch)
+
+            row = {
+                "run_id":        args.run_id or exp_name,
+                "experiment":    exp_name,
+                "epoch":         epoch + 1,
+                "lr":            args.lr,
+                "batch":         args.batch,
+                "dropout":       args.dropout,
+                "num_res_units": args.num_res_units,
+                "channels":      args.channels,
+                "train_loss":    train_loss,
+                "val_loss":      val_loss,
+                "dice_prostate": dice["prostate"],
+                "dice_rectum":   dice["rectum"],
+                "dice_urethra":  dice["urethra"],
+                "is_best":       False,
+            }
 
             print(
-                f"  Step {step + 1}/{len(train_loader)}, "
-                f"Loss: {loss.item():.4f} | "
-                f"Prostate: {step_dice[1]:.4f}, "
-                f"Urethra: {step_dice[2]:.4f}, "
-                f"Rectum: {step_dice[3]:.4f}"
+                f"Epoch {epoch+1} | Train {train_loss:.4f} | Val {val_loss:.4f} | "
+                f"P={dice['prostate']:.4f}  R={dice['rectum']:.4f}  U={dice['urethra']:.4f}"
             )
 
-        val_loss = 0
-        dice_stats = {
-            class_id: {"intersection": 0.0, "denominator": 0.0}
-            for class_id in class_names
-        }
-        model.eval()
-        with torch.no_grad():
-            for val_data in val_loader:
-                inputs_val = val_data["image"].to(device)
-                labels_val = val_data["label"].to(device)
-                labels_val = labels_val.long()
-                outputs_val = model(inputs_val)
-                labels_val_single = convert_labels(labels_val)
-                _, _, loss_val_batch = criterion(outputs_val, labels_val_single)
+            # ---- Save best ----
+            if val_loss < best_val_loss:
+                best_val_loss  = val_loss
+                no_improve     = 0
+                row["is_best"] = True
 
-                val_loss += loss_val_batch.item()
-
-                probabilities = torch.softmax(outputs_val, dim=1)
-                preds = torch.argmax(outputs_val, dim=1, keepdim=True)
-                update_dice_stats(dice_stats, preds, labels_val_single, class_names.keys())
-
-        dice_per_class = {
-            class_id: compute_dice_from_stats(dice_stats, class_id)
-            for class_id in class_names
-        }
-
-        print(
-            f"Epoch {epoch + 1}/{num_epochs}, "
-            f"Train Loss: {epoch_loss / len(train_loader):.4f}, "
-            f"Val Loss: {val_loss / len(val_loader):.4f}"
-        )
-        print(
-            f"Dice | "
-            f"Prostate: {dice_per_class[1]:.4f}, "
-            f"Urethra: {dice_per_class[2]:.4f}, "
-            f"Rectum: {dice_per_class[3]:.4f}"
-        )
-
-        writer.add_scalar("Loss/train", epoch_loss / len(train_loader), epoch)
-        writer.add_scalar("Loss/validate", val_loss / len(val_loader), epoch)
-
-        if epoch % save_interval == 0:
-            torch.save(
-                {
-                    "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
+                torch.save({
+                    "epoch":                epoch + 1,
+                    "model_state_dict":     model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
-                },
-                os.path.join(checkpoint_dir, f"unet_model_{epoch}.pth"),
-            )
+                    "train_loss":           train_loss,
+                    "val_loss":             val_loss,
+                    "dice_prostate":        dice["prostate"],
+                    "dice_rectum":          dice["rectum"],
+                    "dice_urethra":         dice["urethra"],
+                }, os.path.join(checkpoint_dir, "best_model.pth"))
 
-    torch.save(model, os.path.join(checkpoint_dir, "unet_model.pth"))
+                with open(best_metrics_path, "w") as f:
+                    json.dump(row, f, indent=2)
+
+                print("  New best model saved.")
+            else:
+                no_improve += 1
+                print(f"  No improvement {no_improve}/{args.patience}")
+
+            append_metrics_row(metrics_path, row, fieldnames)
+
+            if (epoch + 1) % 5 == 0:
+                torch.save({
+                    "epoch":            epoch + 1,
+                    "model_state_dict": model.state_dict(),
+                }, os.path.join(checkpoint_dir, f"epoch_{epoch+1}.pth"))
+
+            if no_improve >= args.patience:
+                print("Early stopping.")
+                break
+
+    finally:
+        experiment.end()
