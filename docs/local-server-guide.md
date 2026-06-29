@@ -28,7 +28,7 @@ conda --version
 ## 2. Create a Conda Environment
 
 ```bash
-conda create -n myenv python=3.12 -y
+conda create -n myenv python=3.10 -y
 conda activate myenv
 ```
 
@@ -54,10 +54,10 @@ Then install PyTorch 1.13 with CUDA 11.6:
 pip install torch==1.13.0+cu116 torchvision==0.14.0+cu116 torchaudio==0.13.0 --extra-index-url https://download.pytorch.org/whl/cu116
 ```
 
-Install other common libraries:
+Install other common libraries. **Always install PyTorch first** — monai will otherwise pull in a newer torch and overwrite it. Pin `torch` in the same command so pip won't upgrade it:
 
 ```bash
-pip install monai nibabel numpy scikit-learn matplotlib comet_ml
+pip install monai nibabel numpy scikit-learn matplotlib comet_ml "torch==1.13.0+cu116" --extra-index-url https://download.pytorch.org/whl/cu116
 ```
 
 Verify the GPU is accessible:
@@ -273,13 +273,13 @@ The `$(date ...)` suffix gives each run its own timestamped log file so they do 
 
 ## Quick Reference
 
-| Task | Command |
-|---|---|
-| Activate env | `conda activate myenv` |
-| Check GPU | `nvidia-smi` |
-| Watch GPU live | `watch -n 1 nvidia-smi` |
+| Task                  | Command                                       |
+|-----------------------|-----------------------------------------------|
+| Activate env          | `conda activate myenv`                        |
+| Check GPU             | `nvidia-smi`                                  |
+| Watch GPU live        | `watch -n 1 nvidia-smi`                       |
 | Launch background job | `nohup python train.py > logs/run.log 2>&1 &` |
-| Follow log | `tail -f logs/run.log` |
-| Find your PIDs | `pgrep -a -u $USER python` |
-| Kill a job | `kill <PID>` |
-| Check Comet | https://www.comet.com → your project |
+| Follow log            | `tail -f logs/run.log`                        |
+| Find your PIDs        | `pgrep -a -u $USER python`                    |
+| Kill a job            | `kill <PID>`                                  |
+| Check Comet           | https://www.comet.com → your project          |
