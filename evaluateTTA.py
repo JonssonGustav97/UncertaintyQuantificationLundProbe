@@ -86,7 +86,11 @@ def calibration_scores(probs, targets, n_bins=15):
     ace = 0.0
     valid_bins = 0
     for i in range(n_bins):
-        mask = (probs >= bins[i]) & (probs < bins[i + 1])
+        # the final bin is closed on the right, so a voxel at exactly
+        # p == 1.0 is counted instead of falling outside every bin
+        upper = ((probs <= bins[i + 1]) if i == n_bins - 1
+                 else (probs < bins[i + 1]))
+        mask  = (probs >= bins[i]) & upper
         if mask.sum() > 0:
             bin_conf  = probs[mask].mean()
             bin_acc   = targets[mask].mean()
@@ -105,7 +109,11 @@ def reliability_bins(probs, targets, n_bins=15):
     bins    = torch.linspace(0, 1, n_bins + 1)
     xs, ys  = [], []
     for i in range(n_bins):
-        mask = (probs >= bins[i]) & (probs < bins[i + 1])
+        # the final bin is closed on the right, so a voxel at exactly
+        # p == 1.0 is counted instead of falling outside every bin
+        upper = ((probs <= bins[i + 1]) if i == n_bins - 1
+                 else (probs < bins[i + 1]))
+        mask  = (probs >= bins[i]) & upper
         if mask.sum() > 0:
             xs.append(probs[mask].mean().item())
             ys.append(targets[mask].mean().item())
@@ -120,6 +128,96 @@ def ncc_3d(pred, target, eps=1e-8):
     num    = torch.sum(pred * target)
     denom  = torch.sqrt(torch.sum(pred ** 2) * torch.sum(target ** 2) + eps)
     return (num / denom).item()
+
+
+PROB_LO, PROB_HI = 0.01, 0.99   # a voxel counts as uncertain when its mean
+                                # probability lies strictly inside this band
+
+
+def std_map_metrics(pred_std, gt_std, pred_mean, gt_mean,
+                    lo=PROB_LO, hi=PROB_HI, eps=1e-8):
+    """Agreement between the predicted and the inter-observer std maps, measured
+    over the voxels that are genuinely uncertain.
+
+    A voxel counts as uncertain when its *mean* map lies strictly inside
+    (lo, hi) - the label there is neither confidently background nor
+    confidently foreground. The metrics run on the union of the model's
+    uncertain voxels and the observers', so uncertainty placed where the
+    observers were unanimous is penalised just as missing uncertainty is.
+    The exception is ratio, which integrates over the whole volume and so is
+    unaffected by either mask; see below.
+
+    With N binary observers, gt_mean in (lo, hi) means at least one but not all
+    of them included the voxel, so the GT side of the mask is the same set as
+    "the observers disagreed". The model side is what this definition changes:
+    it now covers every voxel the model is unsure about, whether that shows up
+    as spread across samples or as a soft mean probability.
+
+    Returns a dict with:
+      ncc     Pearson correlation of the two std maps over the union mask.
+              Scale-invariant, so it scores *where* the uncertainty sits, not
+              how large it is. Mean-centred, so it can go negative when the two
+              maps barely overlap.
+      cos     the same overlap without subtracting the means, i.e. cosine
+              similarity. Std maps are non-negative with a meaningful zero, so
+              centring imposes an arbitrary reference that also shifts with the
+              mask. Bounded [0, 1]: 1 = proportional maps, 0 = disjoint.
+      mae_gt  sum |pred_std - gt_std| over the union, divided by the number of
+              GT-uncertain voxels. The denominator does not depend on the model,
+              so uncertainty invented where the observers agreed is penalised
+              rather than averaged away. An error density, not bounded by 1.
+      ratio   total predicted std over the whole volume divided by total GT
+              std: does the model produce the right *amount* of uncertainty?
+              1.0 is correct, below 1 too little, above 1 too much. gt_std is 0
+              wherever the observers agreed, so the denominator already equals
+              the sum over the GT-uncertain voxels - this metric needs no mask
+              and, alone among the entries here, does not depend on lo/hi.
+              Unbounded above. It scores amount only, not placement: a model
+              can score 1.0 with every uncertain voxel in the wrong place, so
+              read it next to wjac/cos. Aggregate in log space or by median -
+              the arithmetic mean of a ratio is biased towards "too much".
+      wjac    weighted Jaccard (Ruzicka) similarity of the two std maps over the
+              union mask: sum min(gt, pred) / sum max(gt, pred), equivalently
+              1 - sum|gt - pred| / sum max(gt, pred). Bounded [0, 1], 1 = the
+              maps are identical. Unlike ncc/cos this is NOT scale-invariant -
+              a map that is uniformly half the right size scores 0.5 - so it
+              answers placement and magnitude together in one number.
+
+    All are nan if the observers agree everywhere for this organ/case; ncc is
+    additionally nan if either map is constant on the union.
+    """
+    def flat(a):
+        return torch.as_tensor(a).detach().cpu().reshape(-1).float()
+    pred, gt = flat(pred_std), flat(gt_std)
+    pm, gm   = flat(pred_mean), flat(gt_mean)
+    gunc  = (gm > lo) & (gm < hi)
+    mask  = gunc | ((pm > lo) & (pm < hi))
+    n     = int(mask.sum())
+    n_gt  = int(gunc.sum())
+    if n == 0 or n_gt == 0:
+        return {"ncc": float("nan"), "cos": float("nan"),
+                "mae_gt": float("nan"), "ratio": float("nan"),
+                "wjac": float("nan")}
+    gt_tot = gt.sum()
+    ratio  = ((pred.sum() / gt_tot).item()
+              if float(gt_tot) > 0 else float("nan"))
+    pred   = pred[mask]
+    gt     = gt[mask]
+    mae_gt = (pred - gt).abs().sum().item() / n_gt
+    cos    = (torch.sum(pred * gt)
+              / torch.sqrt(torch.sum(pred ** 2) * torch.sum(gt ** 2) + eps)).item()
+    sum_max = torch.maximum(pred, gt).sum()
+    wjac    = ((torch.minimum(pred, gt).sum() / sum_max).item()
+               if float(sum_max) > 0 else float("nan"))
+    if n < 2 or pred.var() < 1e-20 or gt.var() < 1e-20:
+        ncc = float("nan")
+    else:
+        pc    = pred - pred.mean()
+        gc    = gt - gt.mean()
+        denom = torch.sqrt(torch.sum(pc ** 2) * torch.sum(gc ** 2) + eps)
+        ncc   = (torch.sum(pc * gc) / denom).item()
+    return {"ncc": ncc, "cos": cos, "mae_gt": mae_gt, "ratio": ratio,
+            "wjac": wjac}
 
 
 def generalized_energy_distance(preds, gts):
@@ -280,9 +378,16 @@ for case_idx, batch_data in enumerate(tqdm(test_loader, desc="Evaluating TTA")):
                 pred_bin_b, gt_bin_b, SURFACE_DICE_THRESHOLDS[organ]
             )
             ece, ace = calibration_scores(pred_mean_b.squeeze(), gt_mean_b.squeeze())
-            row[f"ece_{organ}"] = ece
-            row[f"ace_{organ}"] = ace
+            row[f"ece_{organ}"] = f"{ece:.12f}"
+            row[f"ace_{organ}"] = f"{ace:.12f}"
             row[f"NCC_{organ}"] = ncc_3d(pred_mean_b, gt_mean_b)
+            sm = std_map_metrics(pred_std_b, gt_std_np,
+                                   pred_mean_b, gt_mean_b)
+            row[f"NCC_std_{organ}"]     = sm["ncc"]
+            row[f"cosNCC_std_{organ}"]   = sm["cos"]
+            row[f"MAEgt_std_{organ}"]   = sm["mae_gt"]
+            row[f"ratio_std_{organ}"]    = sm["ratio"]
+            row[f"wjac_std_{organ}"]      = sm["wjac"]
             row[f"ged_{organ}"] = generalized_energy_distance(pred_samples, gt_obs)
             row[f"mmd_{organ}"] = maximum_mean_discrepancy(pred_samples, gt_obs)
             row[f"hm_{organ}"]  = hungarian_matching(pred_samples, gt_obs)
@@ -342,6 +447,7 @@ for o in ORGANS:
     fieldnames += [
         f"dice_{o}", f"hd_{o}", f"surface_dice_{o}",
         f"ece_{o}", f"ace_{o}", f"NCC_{o}",
+        f"NCC_std_{o}", f"cosNCC_std_{o}", f"MAEgt_std_{o}", f"ratio_std_{o}", f"wjac_std_{o}",
         f"ged_{o}", f"mmd_{o}", f"hm_{o}",
     ]
 

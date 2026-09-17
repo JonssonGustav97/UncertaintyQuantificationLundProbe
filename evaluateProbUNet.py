@@ -71,7 +71,11 @@ def calibration_scores(probs, targets, n_bins=15):
     ace = 0.0
     valid_bins = 0
     for i in range(n_bins):
-        mask = (probs >= bins[i]) & (probs < bins[i + 1])
+        # the final bin is closed on the right, so a voxel at exactly
+        # p == 1.0 is counted instead of falling outside every bin
+        upper = ((probs <= bins[i + 1]) if i == n_bins - 1
+                 else (probs < bins[i + 1]))
+        mask  = (probs >= bins[i]) & upper
         if mask.sum() > 0:
             bin_conf = probs[mask].mean()
             bin_acc = targets[mask].mean()
@@ -91,7 +95,11 @@ def reliability_bins(probs, targets, n_bins=15):
     xs = []
     ys = []
     for i in range(n_bins):
-        mask = (probs >= bins[i]) & (probs < bins[i + 1])
+        # the final bin is closed on the right, so a voxel at exactly
+        # p == 1.0 is counted instead of falling outside every bin
+        upper = ((probs <= bins[i + 1]) if i == n_bins - 1
+                 else (probs < bins[i + 1]))
+        mask  = (probs >= bins[i]) & upper
         if mask.sum() > 0:
             xs.append(probs[mask].mean().item())
             ys.append(targets[mask].mean().item())
@@ -127,6 +135,96 @@ def ncc_3d(pred, target, eps=1e-8):
     numerator = torch.sum(pred * target)
     denominator = torch.sqrt(torch.sum(pred**2) * torch.sum(target**2) + eps)
     return (numerator / denominator).item()
+
+
+PROB_LO, PROB_HI = 0.01, 0.99   # a voxel counts as uncertain when its mean
+                                # probability lies strictly inside this band
+
+
+def std_map_metrics(pred_std, gt_std, pred_mean, gt_mean,
+                    lo=PROB_LO, hi=PROB_HI, eps=1e-8):
+    """Agreement between the predicted and the inter-observer std maps, measured
+    over the voxels that are genuinely uncertain.
+
+    A voxel counts as uncertain when its *mean* map lies strictly inside
+    (lo, hi) - the label there is neither confidently background nor
+    confidently foreground. The metrics run on the union of the model's
+    uncertain voxels and the observers', so uncertainty placed where the
+    observers were unanimous is penalised just as missing uncertainty is.
+    The exception is ratio, which integrates over the whole volume and so is
+    unaffected by either mask; see below.
+
+    With N binary observers, gt_mean in (lo, hi) means at least one but not all
+    of them included the voxel, so the GT side of the mask is the same set as
+    "the observers disagreed". The model side is what this definition changes:
+    it now covers every voxel the model is unsure about, whether that shows up
+    as spread across samples or as a soft mean probability.
+
+    Returns a dict with:
+      ncc     Pearson correlation of the two std maps over the union mask.
+              Scale-invariant, so it scores *where* the uncertainty sits, not
+              how large it is. Mean-centred, so it can go negative when the two
+              maps barely overlap.
+      cos     the same overlap without subtracting the means, i.e. cosine
+              similarity. Std maps are non-negative with a meaningful zero, so
+              centring imposes an arbitrary reference that also shifts with the
+              mask. Bounded [0, 1]: 1 = proportional maps, 0 = disjoint.
+      mae_gt  sum |pred_std - gt_std| over the union, divided by the number of
+              GT-uncertain voxels. The denominator does not depend on the model,
+              so uncertainty invented where the observers agreed is penalised
+              rather than averaged away. An error density, not bounded by 1.
+      ratio   total predicted std over the whole volume divided by total GT
+              std: does the model produce the right *amount* of uncertainty?
+              1.0 is correct, below 1 too little, above 1 too much. gt_std is 0
+              wherever the observers agreed, so the denominator already equals
+              the sum over the GT-uncertain voxels - this metric needs no mask
+              and, alone among the entries here, does not depend on lo/hi.
+              Unbounded above. It scores amount only, not placement: a model
+              can score 1.0 with every uncertain voxel in the wrong place, so
+              read it next to wjac/cos. Aggregate in log space or by median -
+              the arithmetic mean of a ratio is biased towards "too much".
+      wjac    weighted Jaccard (Ruzicka) similarity of the two std maps over the
+              union mask: sum min(gt, pred) / sum max(gt, pred), equivalently
+              1 - sum|gt - pred| / sum max(gt, pred). Bounded [0, 1], 1 = the
+              maps are identical. Unlike ncc/cos this is NOT scale-invariant -
+              a map that is uniformly half the right size scores 0.5 - so it
+              answers placement and magnitude together in one number.
+
+    All are nan if the observers agree everywhere for this organ/case; ncc is
+    additionally nan if either map is constant on the union.
+    """
+    def flat(a):
+        return torch.as_tensor(a).detach().cpu().reshape(-1).float()
+    pred, gt = flat(pred_std), flat(gt_std)
+    pm, gm   = flat(pred_mean), flat(gt_mean)
+    gunc  = (gm > lo) & (gm < hi)
+    mask  = gunc | ((pm > lo) & (pm < hi))
+    n     = int(mask.sum())
+    n_gt  = int(gunc.sum())
+    if n == 0 or n_gt == 0:
+        return {"ncc": float("nan"), "cos": float("nan"),
+                "mae_gt": float("nan"), "ratio": float("nan"),
+                "wjac": float("nan")}
+    gt_tot = gt.sum()
+    ratio  = ((pred.sum() / gt_tot).item()
+              if float(gt_tot) > 0 else float("nan"))
+    pred   = pred[mask]
+    gt     = gt[mask]
+    mae_gt = (pred - gt).abs().sum().item() / n_gt
+    cos    = (torch.sum(pred * gt)
+              / torch.sqrt(torch.sum(pred ** 2) * torch.sum(gt ** 2) + eps)).item()
+    sum_max = torch.maximum(pred, gt).sum()
+    wjac    = ((torch.minimum(pred, gt).sum() / sum_max).item()
+               if float(sum_max) > 0 else float("nan"))
+    if n < 2 or pred.var() < 1e-20 or gt.var() < 1e-20:
+        ncc = float("nan")
+    else:
+        pc    = pred - pred.mean()
+        gc    = gt - gt.mean()
+        denom = torch.sqrt(torch.sum(pc ** 2) * torch.sum(gc ** 2) + eps)
+        ncc   = (torch.sum(pc * gc) / denom).item()
+    return {"ncc": ncc, "cos": cos, "mae_gt": mae_gt, "ratio": ratio,
+            "wjac": wjac}
 
 
 def generalized_energy_distance(preds, gts):
@@ -271,6 +369,18 @@ with torch.no_grad():
         gt_urethra_mean = gt_urethra.mean(dim=1)
         gt_rectum_mean = gt_rectum.mean(dim=1)
 
+        # Std maps: over the stochastic samples for the prediction, over the
+        # observers for the GT. Used by std_map_metrics.
+        std_prob = samples.std(dim=0)                            # (B, C, H, W, D)
+        pred_std_prostate = std_prob[:, 1:2]
+        pred_std_urethra  = std_prob[:, 2:3]
+        pred_std_rectum   = std_prob[:, 3:4]
+        # clamp(min=0) to match the prostate-minus-urethra convention the other
+        # eval scripts use, so NCC_std is comparable across methods
+        gt_prostate_std = gt_prostate.clamp(min=0).float().std(dim=1)   # (B,1,H,W,D)
+        gt_urethra_std  = gt_urethra.float().std(dim=1)
+        gt_rectum_std   = gt_rectum.float().std(dim=1)
+
         entropy_gt = entropy_map(gt_prostate_mean) / np.log(2)
         entropy_pred_prostate = entropy_map(pred_prostate) / np.log(2)
         entropy_pred_rectum = entropy_map(pred_rectum) / np.log(2)
@@ -297,6 +407,13 @@ with torch.no_grad():
         gt_prostate_bin = (gt_prostate_mean > threshold).float()
         gt_urethra_bin = (gt_urethra_mean > threshold).float()
         gt_rectum_bin = (gt_rectum_mean > threshold).float()
+
+        sm_p = std_map_metrics(pred_std_prostate, gt_prostate_std,
+                               pred_prostate, gt_prostate_mean)
+        sm_u = std_map_metrics(pred_std_urethra, gt_urethra_std,
+                               pred_urethra, gt_urethra_mean)
+        sm_r = std_map_metrics(pred_std_rectum, gt_rectum_std,
+                               pred_rectum, gt_rectum_mean)
 
         for b in range(B):
             case_name = f"case_{case_idx}_batch_{b}"
@@ -336,9 +453,9 @@ with torch.no_grad():
             all_results.append({
                 "case": f"case_{case_idx}_batch_{b}",
                 "dice_prostate": dice_p, "dice_urethra": dice_u, "dice_rectum": dice_r,
-                "ece_prostate": float(ece_p), "ace_prostate": float(ace_p),
-                "ece_urethra": float(ece_u), "ace_urethra": float(ace_u),
-                "ece_rectum": float(ece_r), "ace_rectum": float(ace_r),
+                "ece_prostate": f"{ece_p:.12f}", "ace_prostate": f"{ace_p:.12f}",
+                "ece_urethra": f"{ece_u:.12f}", "ace_urethra": f"{ace_u:.12f}",
+                "ece_rectum": f"{ece_r:.12f}", "ace_rectum": f"{ace_r:.12f}",
                 "ged_prostate": generalized_energy_distance(pred_samples_p, gt_samples_p),
                 "ged_urethra": generalized_energy_distance(pred_samples_u, gt_samples_u),
                 "ged_rectum": generalized_energy_distance(pred_samples_r, gt_samples_r),
@@ -349,6 +466,16 @@ with torch.no_grad():
                 "hm_urethra": hungarian_matching(pred_samples_u, gt_samples_u),
                 "hm_rectum": hungarian_matching(pred_samples_r, gt_samples_r),
                 "NCC_prostate": ncc_prob_p, "NCC_urethra": ncc_prob_u, "NCC_rectum": ncc_prob_r,
+                "NCC_std_prostate": sm_p["ncc"], "NCC_std_urethra": sm_u["ncc"],
+                "NCC_std_rectum": sm_r["ncc"],
+                "cosNCC_std_prostate": sm_p["cos"], "cosNCC_std_urethra": sm_u["cos"],
+                "cosNCC_std_rectum": sm_r["cos"],
+                "MAEgt_std_prostate": sm_p["mae_gt"], "MAEgt_std_urethra": sm_u["mae_gt"],
+                "MAEgt_std_rectum": sm_r["mae_gt"],
+                "ratio_std_prostate": sm_p["ratio"], "ratio_std_urethra": sm_u["ratio"],
+                "ratio_std_rectum": sm_r["ratio"],
+                "wjac_std_prostate": sm_p["wjac"], "wjac_std_urethra": sm_u["wjac"],
+                "wjac_std_rectum": sm_r["wjac"],
                 "hd_prostate": hd_p, "hd_urethra": hd_u, "hd_rectum": hd_r,
                 "surface_dice_prostate": sd_p, "surface_dice_urethra": sd_u, "surface_dice_rectum": sd_r,
             })
@@ -361,6 +488,11 @@ fieldnames = [
     "mmd_prostate", "mmd_urethra", "mmd_rectum",
     "hm_prostate", "hm_urethra", "hm_rectum",
     "NCC_prostate", "NCC_urethra", "NCC_rectum",
+    "NCC_std_prostate", "NCC_std_urethra", "NCC_std_rectum",
+    "cosNCC_std_prostate", "cosNCC_std_urethra", "cosNCC_std_rectum",
+    "MAEgt_std_prostate", "MAEgt_std_urethra", "MAEgt_std_rectum",
+    "ratio_std_prostate", "ratio_std_urethra", "ratio_std_rectum",
+    "wjac_std_prostate", "wjac_std_urethra", "wjac_std_rectum",
     "hd_prostate", "hd_urethra", "hd_rectum",
     "surface_dice_prostate", "surface_dice_urethra", "surface_dice_rectum",
 ]
