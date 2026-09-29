@@ -7,13 +7,38 @@ import argparse
 import csv
 import json
 import torch
+import torch.nn.functional as F
 import torch.optim as optim
 from tqdm import tqdm
 from monai.networks.nets import UNet
-from monai.losses import DiceCELoss
 from comet_ml import Experiment
 
-from dataloaderV2 import get_dataloaders
+import dataloaderV2
+import dataloader_crop
+
+
+# -------------------------------------------------
+# Padded forward pass
+# -------------------------------------------------
+
+def forward_padded(model, x, multiple):
+    """Zero-pad every spatial dim of x up to a multiple of `multiple`, run the
+    model and crop the output back. The UNet halves each dim once per stride,
+    so e.g. 88 slices can't go through a 4-stride UNet as is; the padding is
+    removed again so loss and predictions only see real voxels."""
+    spatial = x.shape[2:]
+    pads    = [(-s) % multiple for s in spatial]
+    if not any(pads):
+        return model(x)
+    # F.pad takes (last_dim_before, last_dim_after, ..., first_dim_before, ...)
+    pad_arg = []
+    for p in reversed(pads):
+        pad_arg += [p // 2, p - p // 2]
+    out = model(F.pad(x, pad_arg))
+    idx = [slice(None), slice(None)] + [
+        slice(p // 2, p // 2 + s) for p, s in zip(pads, spatial)
+    ]
+    return out[tuple(idx)]
 
 
 # -------------------------------------------------
@@ -98,15 +123,27 @@ if __name__ == "__main__":
     parser.add_argument("--metrics_dir",   type=str,   default=None)
     parser.add_argument("--root_dir",      type=str,
                         default=r"F:\dataset\LundProbe\lund-probe")
+    parser.add_argument("--data",          type=str,   default="resize",
+                        choices=["resize", "crop"],
+                        help="resize: dataloaderV2, volumes resampled to 256x256x64. "
+                             "crop: dataloader_crop, resampled to 1x1x2.5 mm and "
+                             "centre-cropped to 256x256x64.")
     args = parser.parse_args()
 
     channels = tuple(int(c.strip()) for c in args.channels.split(","))
     strides  = (2,) * (len(channels) - 1)
     ch_str   = "x".join(str(c) for c in channels)
+    # Every spatial dim must survive len(strides) halvings.
+    pad_multiple = 2 ** len(strides)
+
+    get_dataloaders = (dataloader_crop if args.data == "crop"
+                       else dataloaderV2).get_dataloaders
 
     exp_name = (
-        f"unet_lr{args.lr}_batch{args.batch}"
+        f"unet{'_crop' if args.data == 'crop' else ''}"
+        f"_lr{args.lr}_batch{args.batch}"
         f"_dropout{args.dropout}_res{args.num_res_units}_ch{ch_str}"
+        f"_ce"
     )
     checkpoint_dir = os.path.join("checkpoints", exp_name)
     os.makedirs(checkpoint_dir, exist_ok=True)
@@ -134,6 +171,8 @@ if __name__ == "__main__":
         "channels":      args.channels,
         "epochs":        args.epochs,
         "patience":      args.patience,
+        "data":          args.data,
+        "loss":          "ce",
     })
 
     # -------------------------------------------------
@@ -169,12 +208,12 @@ if __name__ == "__main__":
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-7
     )
-    criterion = DiceCELoss(
-        include_background=False,
-        to_onehot_y=True,
-        softmax=True,
-        reduction="mean",
-    )
+    # Plain voxel-wise cross-entropy over all 4 classes (incl. background), no
+    # Dice term. Takes logits (B, 4, ...) and class indices (B, ...).
+    ce_loss = torch.nn.CrossEntropyLoss()
+
+    def criterion(outputs, labels_single):
+        return ce_loss(outputs, labels_single[:, 0])
 
     fieldnames = [
         "run_id", "experiment", "epoch",
@@ -204,7 +243,7 @@ if __name__ == "__main__":
                 labels_single = convert_labels(labels)
 
                 optimizer.zero_grad(set_to_none=True)
-                outputs = model(images)
+                outputs = forward_padded(model, images, pad_multiple)
                 loss    = criterion(outputs, labels_single)
                 loss.backward()
                 optimizer.step()
@@ -226,7 +265,7 @@ if __name__ == "__main__":
                     labels        = batch["label"].to(device, non_blocking=True)
                     labels_single = convert_labels(labels)
 
-                    outputs = model(images)
+                    outputs = forward_padded(model, images, pad_multiple)
                     loss    = criterion(outputs, labels_single)
                     val_loss += loss.item() * images.size(0)
 
