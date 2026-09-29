@@ -38,9 +38,7 @@ class GaussianHead(nn.Module):
         return Normal(loc=mu, scale=torch.exp(log_sigma))
 
 
-# -----------------------
-# "finest" layout (first version of this file)
-# -----------------------
+
 
 class HierarchicalLatentNet(nn.Module):
     """
@@ -322,45 +320,6 @@ class PHiSegLikelihood(nn.Module):
 # -----------------------
 
 class PHiSeg3D(nn.Module):
-    """
-    3D PHiSeg (Baumgartner et al., MICCAI 2019, https://arxiv.org/abs/1906.04045).
-
-    Differences to ProbabilisticUnet3D:
-      - Latents are spatial maps on several resolution levels, not one global
-        vector, so samples can vary locally (e.g. only at the apex).
-      - Latent levels form a hierarchy: z_l is conditioned on z_{l+1}.
-      - The segmentation is decoded from z alone, with no image skip path.
-      - KL is summed over all latent levels and voxels.
-
-    layout="original" follows baumgach/PHiSeg-code:
-      - prior/posterior encoder: 3 convs per level, average pooling between
-        levels; posterior input is the one-hot segmentation minus 0.5;
-      - latents on the latent_levels coarsest of the len(num_filters)
-        resolution levels (the original: 5 of 7, finest latent at 1/4 res);
-      - coarsest latent: mu from a 3x3x3 conv and sigma from a 1x1x1 conv on
-        the encoder features; other levels: 2 convs on [features, upsampled
-        z], then 1x1x1 convs; sigma = softplus; default weight init;
-      - z_{l+1} reaches level l through a learned upsampling (x2 + 2 convs);
-      - decoder from z only: 2 convs per z, then (R - L) x (x2 + 1 conv) up to
-        resolution level l, an upward path (x2 + 1 conv, concat, 2 convs), and
-        logits per level upsampled (nearest) to full resolution and summed
-        coarse-to-fine; with deep_supervision, CE against the full-resolution
-        labels is applied to each of these partial sums, all weighted 1;
-      - KL of latent level l (0 = finest latent) is weighted kl_level_base**l
-        (the original uses 4**l in 2D).
-    Deliberate 3D deviations: 3D convs and trilinear upsampling; GroupNorm
-    instead of BatchNorm (batch size 1); decoder channels follow the
-    resolution level (the original's upward path uses the channel count of a
-    coarser level, which in 3D would put 64 channels at full resolution);
-    sigma has a floor of SIGMA_FLOOR.
-    layout="finest" is the first version of this file (latents on the finest
-    levels, plain trilinear z upsampling, deep supervision at each level's own
-    resolution); it is the default only so that older checkpoints, whose
-    model_config lacks these keys, still load.
-
-    Same interface as ProbabilisticUnet3D: forward(), elbo(), sample(),
-    reconstruct(), and the attributes kl and reconstruction_loss.
-    """
     def __init__(self, input_channels=1, num_classes=4, num_filters=None,
                  latent_levels=5, zdim=2, beta=1.0, deep_supervision=True,
                  no_convs_per_block=2, layout="finest", kl_level_base=1.0):
