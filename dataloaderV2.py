@@ -1,3 +1,15 @@
+"""Whole-volume loader: every scan resized to 256 x 256 x 64 voxels (the voxel
+size follows the scan; dataloader_crop instead crops a fixed 1 x 1 x 2.5 mm box).
+
+Preprocessing as in dataloader_crop / DrDryg/lundprobe-uncertainty (docs/data.md):
+resampling is exact area averaging, and the masks keep their partial-volume
+fractions (fraction of each output voxel inside the contour) instead of being
+thresholded, for training targets and test annotations alike. The T2 is set to
+0 outside the body outline and divided by its median inside the body.
+Augmentation is in-plane (flip, rotation +-15 deg, scale +-10 %) with bilinear
+mask resampling.
+"""
+
 import os
 import nibabel as nib
 import numpy as np
@@ -6,12 +18,8 @@ from torch.utils.data import Dataset
 from sklearn.model_selection import train_test_split
 from monai.transforms import (
     Compose,
-    LoadImaged,
-    EnsureChannelFirstd,
-    ScaleIntensityd,
     ConcatItemsd,
     ToTensord,
-    ResizeD,
     RandFlipd,
     RandAffined,
     RandGaussianNoised,
@@ -20,10 +28,12 @@ from monai.transforms import (
     RandShiftIntensityd,
     EnsureTyped,
 )
-from monai.transforms import Resize
 from monai.data import DataLoader
-from monai.transforms.transform import Transform, MapTransform
+from monai.transforms.transform import Transform
 from monai.data import PersistentDataset
+
+RESIZE_SIZE = (256, 256, 64)   # output grid, voxels
+MASK_KEYS   = ["prostate", "urethra", "rectum"]
 
 def find_file_with_extensions(folder, basename, exts=(".nii", ".nii.gz")):
     for ext in exts:
@@ -43,6 +53,87 @@ class SelectOrganLabel(Transform):
         for key in ("prostate", "urethra", "rectum"):
             data.pop(key, None)
         return data
+
+def resample_whole(arr, size=RESIZE_SIZE):
+    """Exact area resampling of the whole volume to `size` voxels: every output
+    voxel is the overlap-weighted mean of the native voxels it covers (the
+    weights of dataloader_crop.area_weights, with the box spanning the volume)."""
+    from dataloader_crop import area_weights   # here: dataloader_crop imports this module
+    arr = np.asarray(arr, dtype=np.float32)
+    for ax, n_out in enumerate(size):
+        n_in = arr.shape[ax]
+        w, _, _ = area_weights(n_in, 1.0, n_out, n_in / n_out)
+        # contract this axis with its weights; tensordot puts the new axis last
+        arr = np.moveaxis(np.tensordot(arr, w.astype(np.float32), axes=([ax], [1])), -1, ax)
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def load_mask_resized(path, size=RESIZE_SIZE):
+    """A mask resampled to `size`, NOT thresholded afterwards: each voxel holds
+    the fraction of it inside the contour."""
+    arr = (np.asarray(nib.load(path).dataobj) > 0).astype(np.float32)
+    return np.clip(resample_whole(arr, size), 0.0, 1.0)
+
+
+def load_t2_resized(path, size=RESIZE_SIZE):
+    """The T2 normalised as in dataloader_crop.load_t2_center_crop - 0 outside the
+    body outline (sCT/mask_BODY), divided by the median T2 intensity inside the
+    body (here over all slices, which this loader keeps) - then resampled to `size`.
+
+    The body mask lies on a sub-box of the T2 grid with the same voxel size
+    (a pure index offset, read from the affines)."""
+    from dataloader_crop import body_mask_path
+    img = nib.load(path)
+    raw = np.asarray(img.dataobj, dtype=np.float32)
+    body_img = nib.load(body_mask_path(path))
+    if not np.allclose(body_img.affine[:3, :3], img.affine[:3, :3], atol=1e-3):
+        raise ValueError(f"{body_mask_path(path)}: not on the T2 voxel grid")
+    # T2 index of body voxel (0, 0, 0)
+    off = np.rint(np.linalg.solve(img.affine, body_img.affine @ [0, 0, 0, 1])[:3]).astype(int)
+
+    body = np.zeros(raw.shape[:3], bool)
+    src, dst = [], []
+    for o, n_body, n_t2 in zip(off, body_img.shape[:3], raw.shape[:3]):
+        s0, s1 = max(-o, 0), min(n_t2 - o, n_body)
+        src.append(slice(s0, s1)); dst.append(slice(s0 + o, s1 + o))
+    if all(s.stop > s.start for s in src):
+        body[tuple(dst)] = np.asarray(body_img.dataobj[tuple(src)]) > 0
+    if not body.any():
+        raise ValueError(f"{path}: empty body mask")
+    median = float(np.median(raw[body]))
+    return resample_whole(np.where(body, raw, 0.0).astype(np.float32) / median, size)
+
+
+class LoadResizedd(Transform):
+    """{key: path} -> {key: (1, *size) float32}. "image" is the T2, normalised by
+    load_t2_resized; every other key is a mask (load_mask_resized)."""
+
+    def __init__(self, keys, size=RESIZE_SIZE):
+        self.keys = keys
+        self.size = size
+
+    def __call__(self, data):
+        data = dict(data)
+        for key in self.keys:
+            load = load_t2_resized if key == "image" else load_mask_resized
+            data[key] = load(data[key], self.size)[np.newaxis]
+        return data
+
+
+class StackResizedAnnotations(Transform):
+    """Every observer mask of a key, resampled and stacked: (N_observers, 1, *size)."""
+
+    def __init__(self, keys, size=RESIZE_SIZE):
+        self.keys = keys
+        self.size = size
+
+    def __call__(self, data):
+        for key in self.keys:
+            if isinstance(data[key], list):
+                data[key] = np.stack(
+                    [load_mask_resized(p, self.size)[np.newaxis] for p in data[key]], axis=0)
+        return data
+
 
 class AugmentedDataset(Dataset):
     """
@@ -191,47 +282,46 @@ def get_dataloaders(
         annotator=annotator,
     )
 
-    cache_dir = os.path.join(resolve_cache_root(cache_root), "shared")
-    os.makedirs(cache_dir, exist_ok=True)
+    from dataloader_crop import SelectOrganSoftLabel   # here: dataloader_crop imports this module
+
+    cache_dir = resize_cache_dir(cache_root)
 
     if dataset_type == "basePart":
         train_data = all_data["train"]
         val_data   = all_data["val"]
 
+        keys = ["image"] + MASK_KEYS
+        # Image: T2 / median body intensity, 0 outside the body (load_t2_resized);
+        # masks: voxel fractions (load_mask_resized).
         base_transforms = Compose([
-            LoadImaged(
-                keys=["image", "prostate", "urethra", "rectum"],
-                dtype=np.float32,
-            ),
-            EnsureChannelFirstd(keys=["image", "prostate", "urethra", "rectum"]),
-            ScaleIntensityd(keys=["image"]),
-            ResizeD(keys=["image"],
-                    spatial_size=(256, 256, 64), mode="trilinear"),
-            ResizeD(keys=["prostate", "urethra", "rectum"],
-                    spatial_size=(256, 256, 64), mode="nearest"),
-            EnsureTyped(keys=["image", "prostate", "urethra", "rectum"]),
+            LoadResizedd(keys=keys),
+            EnsureTyped(keys=keys),
         ])
-        mask_keys = ["prostate", "urethra", "rectum"]
 
         if target_class is None:
-            label_setup      = [ConcatItemsd(keys=mask_keys, name="label", dim=0)]
-            val_label_setup  = [ConcatItemsd(keys=mask_keys, name="label", dim=0)]
-            aug_spatial_keys = ["image", "prostate", "urethra", "rectum"]
+            label_setup      = [ConcatItemsd(keys=MASK_KEYS, name="label", dim=0)]
+            val_label_setup  = [ConcatItemsd(keys=MASK_KEYS, name="label", dim=0)]
+            aug_spatial_keys = keys
             aug_final_keys   = ["image", "label"]
         else:
-            label_setup      = [SelectOrganLabel(target_class)]
-            val_label_setup  = [SelectOrganLabel(target_class)]
+            label_setup      = [SelectOrganSoftLabel(target_class)]
+            val_label_setup  = [SelectOrganSoftLabel(target_class)]
             aug_spatial_keys = ["image", target_class]
             aug_final_keys   = ["image", "label"]
 
         aug_transforms = Compose([
             RandFlipd(keys=aug_spatial_keys, prob=0.5, spatial_axis=0),
+            # In-plane only (the third angle turns the axial plane; out-of-plane
+            # rotations would mix the thick slices), as in DrDryg's set-up:
+            # rotation +-15 deg and scale +-10 %. Masks are resampled bilinearly
+            # so they stay fractions; the image keeps border padding.
             RandAffined(
                 keys=aug_spatial_keys,
-                mode=["bilinear"] + ["nearest"] * (len(aug_spatial_keys) - 1),
+                mode=["bilinear"] * len(aug_spatial_keys),
                 prob=0.7,
-                rotate_range=(np.pi / 18, np.pi / 18, np.pi / 18),
-                padding_mode="border",
+                rotate_range=(0.0, 0.0, np.pi / 12),
+                scale_range=(0.1, 0.1, 0.0),
+                padding_mode=["border"] + ["zeros"] * (len(aug_spatial_keys) - 1),
             ),
             RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.05),
             RandGaussianSmoothd(
@@ -276,50 +366,12 @@ def get_dataloaders(
     # -----------------------------------------------------------------------
     # extendedPart (test) — all masks kept as stacked annotations
     # -----------------------------------------------------------------------
+    # Same resampling and intensity normalisation as train/val.
     else:
-        class StackAnnotations(Transform):
-            def __init__(self, keys):
-                self.keys = keys
-
-            def __call__(self, data):
-                for key in self.keys:
-                    paths = data[key]
-                    if isinstance(paths, list):
-                        masks = []
-                        for p in paths:
-                            arr = nib.load(p).get_fdata()
-                            if arr.ndim == 3:
-                                arr = arr[np.newaxis, ...]
-                            masks.append(arr)
-                        data[key] = np.stack(masks, axis=0)
-                return data
-
-        class ResizeAnnotationsd(MapTransform):
-            def __init__(self, keys, spatial_size):
-                super().__init__(keys)
-                self.spatial_size = spatial_size
-                self.resizer = Resize(spatial_size=spatial_size, mode="nearest")
-
-            def __call__(self, data):
-                for key in self.keys:
-                    if key in data:
-                        ann     = data[key]
-                        resized = [self.resizer(ann[i]) for i in range(ann.shape[0])]
-                        data[key] = np.stack(resized, axis=0)
-                return data
-
         test_transforms = Compose([
-            LoadImaged(keys=["image"]),
-            StackAnnotations(keys=["prostate", "urethra", "rectum"]),
-            EnsureChannelFirstd(keys=["image"]),
-            EnsureTyped(keys=["image"], track_meta=True),
-            ScaleIntensityd(keys=["image"]),
-            ResizeD(keys=["image"], spatial_size=(256, 256, 64), mode="trilinear"),
-            ResizeAnnotationsd(
-                keys=["prostate", "urethra", "rectum"],
-                spatial_size=(256, 256, 64),
-            ),
-            ToTensord(keys=["image", "prostate", "urethra", "rectum"]),
+            LoadResizedd(keys=["image"]),
+            StackResizedAnnotations(keys=MASK_KEYS),
+            ToTensord(keys=["image"] + MASK_KEYS),
         ])
 
         test_ds = PersistentDataset(
@@ -332,3 +384,38 @@ def get_dataloaders(
             test_ds, batch_size=batch_size, shuffle=False,
             num_workers=num_workers, pin_memory=True,
         )
+
+def resize_cache_dir(cache_root=None):
+    """Cache folder of this preprocessing. PersistentDataset keys its cache on the
+    data dicts (file paths) only, not on the transforms, so every preprocessing
+    change needs its own folder:
+      _frac    exact area resampling, masks kept as voxel fractions
+      _t2med   T2 / median body intensity, 0 outside the body
+    (the older "shared" cache holds min-max scaled images and nearest-neighbour masks)."""
+    cache_dir = os.path.join(resolve_cache_root(cache_root), "shared_frac_t2med")
+    os.makedirs(cache_dir, exist_ok=True)
+    return cache_dir
+
+
+def get_val_patient_loader(root_dir, organs=("prostate", "urethra"), cache_root=None,
+                           num_workers=0, annotator=None):
+    """The validation split (basePart, same split as get_dataloaders) one
+    PATIENT per item, with every annotator's mask of each organ:
+    {"image": (1, 1, H, W, D), organ: (1, N_annotators, 1, H, W, D)}. The
+    target of DrDryg-style validation is their mean (the rater mean), scored
+    on the whole volume without augmentation. With `annotator`, only the
+    patients that annotator delineated and only their mask (ensemble members)."""
+    val_entries = build_dataset_dicts(root_dir, dataset_type="basePart", annotator=annotator)["val"]
+    patients = {}
+    for e in val_entries:                    # one entry per (patient, annotator)
+        p = patients.setdefault(e["image"], {"image": e["image"], **{o: [] for o in organs}})
+        for o in organs:
+            p[o].append(e[o])
+    transforms = Compose([
+        LoadResizedd(keys=["image"]),
+        StackResizedAnnotations(keys=list(organs)),
+        ToTensord(keys=["image", *organs]),
+    ])
+    ds = PersistentDataset(data=list(patients.values()), transform=transforms,
+                           cache_dir=os.path.join(resize_cache_dir(cache_root), "val_patients"))
+    return DataLoader(ds, batch_size=1, shuffle=False, num_workers=num_workers, pin_memory=False)

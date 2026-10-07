@@ -15,6 +15,10 @@ from comet_ml import Experiment
 
 import dataloaderV2
 import dataloader_crop
+from organ_labels import (ORGAN_CHOICES, ALL_ORGANS, class_names, num_classes,
+                          loader_target, exp_tag, to_class_index, to_soft_target)
+from train_common import (LR, WEIGHT_DECAY, EPOCHS, VAL_EVERY, VAL_PATIENCE,
+                          make_optimizer, is_val_epoch, validate_patients, SELECT_ON)
 
 
 # -------------------------------------------------
@@ -86,35 +90,53 @@ def append_metrics_row(path, row, fieldnames):
 
 if __name__ == "__main__":
 
+    # Optimiser, schedule, validation and stopping as in train_UNet.py /
+    # DrDryg (train_common.py), except: the lr is the low fine-tuning lr, since
+    # each member starts from the pooled U-Net, and a member is validated against
+    # its OWN annotator's masks (the annotator it models), not the rater mean.
     parser = argparse.ArgumentParser()
     parser.add_argument("--annotator",     type=str,   required=True,
                         help="Annotator name, e.g. 'radres_2'. Only that annotator's masks are used.")
     parser.add_argument("--lr",            type=float, default=1e-5,
                         help="Fine-tuning LR. Kept low since training starts from --pretrained_path.")
+    parser.add_argument("--weight_decay",  type=float, default=WEIGHT_DECAY)
     parser.add_argument("--batch",         type=int,   default=2)
-    parser.add_argument("--epochs",        type=int,   default=500)
-    parser.add_argument("--patience",      type=int,   default=30)
+    parser.add_argument("--epochs",        type=int,   default=EPOCHS,
+                        help="Also the length of the cosine lr schedule.")
+    parser.add_argument("--patience",      type=int,   default=VAL_PATIENCE,
+                        help="Early stopping: validations (= epochs) without improvement of the val BCE.")
+    parser.add_argument("--val_every",     type=int,   default=VAL_EVERY)
     parser.add_argument("--dropout",       type=float, default=0.3)
+    parser.add_argument("--norm",          type=str,   default="instance", choices=["instance", "batch"],
+                        help="Overridden by the pretrained checkpoint's norm when it records one.")
     parser.add_argument("--num_res_units", type=int,   default=2)
-    parser.add_argument("--channels",      type=str,   default="16,32,64,128,256",
-                        help="Comma-separated UNet channel sizes, e.g. 16,32,64,128,256")
+    parser.add_argument("--channels",      type=str,   default="32,64,128,256,512",
+                        help="Comma-separated UNet channel sizes; must match the pretrained U-Net.")
     parser.add_argument("--run_id",        type=str,   default=None)
     parser.add_argument("--metrics_dir",   type=str,   default=None)
     parser.add_argument("--root_dir",      type=str,
-                        default=r"F:\dataset\LundProbe\lund-probe")
-    parser.add_argument("--pretrained_path", type=str, default=os.path.join(
-                            os.path.dirname(os.path.abspath(__file__)), "checkpoints",
-                            "unet_lr0.0001_batch8_dropout0.3_res2_ch16x32x64x128x256",
-                            "best_model.pth"),
-                        help="Checkpoint (trained on all annotators pooled) to warm-start "
-                             "each ensemble member from. Set to '' to train from scratch. "
-                             "Must match --data (a crop run needs a crop checkpoint).")
-    parser.add_argument("--data",          type=str,   default="resize",
-                        choices=["resize", "crop"],
-                        help="resize: dataloaderV2, volumes resampled to 256x256x64. "
-                             "crop: dataloader_crop, resampled to 1x1x2.5 mm and "
-                             "centre-cropped to 256x256x64.")
+                        default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
+                        help="Folder with basePart/. Defaults to $LUNDPROBE_ROOT.")
+    parser.add_argument("--pretrained_path", type=str, default="",
+                        help="Checkpoint of the pooled U-Net (train_UNet.py, same --organ and "
+                             "channels) to warm-start each ensemble member from. '' = from scratch.")
+    parser.add_argument("--data",          type=str,   default="crop", choices=["crop"])
+    parser.add_argument("--organ",         type=str,   default="multiclass",
+                        choices=ORGAN_CHOICES,
+                        help="multiclass: 4-class network. prostate / urethra / rectum: binary "
+                             "network for that organ; --pretrained_path must then be a U-Net "
+                             "trained with the same --organ. See organ_labels.py.")
+    parser.add_argument("--num_workers",   type=int,   default=8)
     args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    pretrained = None
+    if args.pretrained_path and os.path.exists(args.pretrained_path):
+        pretrained = torch.load(args.pretrained_path, map_location=device, weights_only=False)
+        args.norm = pretrained.get("norm", "batch")      # older U-Nets did not record it: batch norm
+    elif args.pretrained_path:
+        raise FileNotFoundError(f"--pretrained_path not found: {args.pretrained_path}")
 
     channels = tuple(int(c.strip()) for c in args.channels.split(","))
     strides  = (2,) * (len(channels) - 1)
@@ -122,8 +144,10 @@ if __name__ == "__main__":
 
     exp_name = (
         f"ensemble_{args.annotator}"
-        f"_unet{'_crop' if args.data == 'crop' else ''}_lr{args.lr}_batch{args.batch}"
+        f"_unet_crop{exp_tag(args.organ)}"
+        f"_lr{args.lr}_batch{args.batch}"
         f"_dropout{args.dropout}_res{args.num_res_units}_ch{ch_str}_ce"
+        f"{'_in' if args.norm == 'instance' else ''}"
     )
     checkpoint_dir = os.path.join("checkpoints_ensemble", args.annotator, exp_name)
     os.makedirs(checkpoint_dir, exist_ok=True)
@@ -146,32 +170,39 @@ if __name__ == "__main__":
     experiment.log_parameters({
         "annotator":       args.annotator,
         "lr":              args.lr,
+        "weight_decay":    args.weight_decay,
+        "optimizer":       "AdamW + cosine annealing",
         "batch":           args.batch,
         "dropout":         args.dropout,
+        "norm":            args.norm,
         "num_res_units":   args.num_res_units,
         "channels":        args.channels,
         "epochs":          args.epochs,
-        "patience":        args.patience,
+        "patience":        f"{args.patience} validations",
+        "val_every":       args.val_every,
+        "selection":       "val BCE vs this annotator's masks (whole volumes), every epoch",
         "pretrained_path": args.pretrained_path,
         "data":            args.data,
+        "organ":           args.organ,
+        "image":           "T2 / median body intensity",
     })
 
     # -------------------------------------------------
-    # Data
+    # Data: this annotator only, for training and validation
     # -------------------------------------------------
-    get_dataloaders = (dataloader_crop if args.data == "crop"
-                       else dataloaderV2).get_dataloaders
-    train_loader, val_loader = get_dataloaders(
+    train_loader, _ = dataloader_crop.get_dataloaders(
         root_dir=args.root_dir,
         batch_size=args.batch,
-        num_workers=8,
+        num_workers=args.num_workers,
         dataset_type="basePart",
         min_annotations=1,
-        target_class=None,
+        target_class=loader_target(args.organ),
         annotator=args.annotator,
     )
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    val_loader = dataloader_crop.get_val_patient_loader(
+        args.root_dir, num_workers=args.num_workers, annotator=args.annotator)
+    print(f"Validation: {len(val_loader.dataset)} patients of {args.annotator}, "
+          f"every {args.val_every} epochs")
 
     # -------------------------------------------------
     # Model
@@ -179,64 +210,76 @@ if __name__ == "__main__":
     model = UNet(
         spatial_dims=3,
         in_channels=1,
-        out_channels=4,          # 0=bg 1=prostate 2=rectum 3=urethra
+        out_channels=num_classes(args.organ),   # 4 (multiclass) or 2 (bg, organ)
         channels=channels,
         strides=strides,
         num_res_units=args.num_res_units,
         dropout=args.dropout,
         act="relu",
-        norm="batch",
+        norm=args.norm,
     ).to(device)
 
-    if args.pretrained_path and os.path.exists(args.pretrained_path):
-        ckpt = torch.load(args.pretrained_path, map_location=device)
-        model.load_state_dict(ckpt["model_state_dict"])
-        print(f"Loaded pretrained weights from {args.pretrained_path}")
+    if pretrained is not None:
+        model.load_state_dict(pretrained["model_state_dict"])
+        print(f"Loaded pretrained weights from {args.pretrained_path} (norm {args.norm})")
     else:
-        print(f"[Warning] pretrained_path not found ({args.pretrained_path}) "
-              f"— training {args.annotator} from scratch")
+        print(f"[Warning] no --pretrained_path — training {args.annotator} from scratch")
 
-    optimizer = optim.Adam(model.parameters(), lr=args.lr)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=10, min_lr=1e-7
-    )
-    # Plain voxel-wise cross-entropy over all 4 classes (incl. background), no
-    # Dice term — the same loss as the pooled U-Net in train_UNet.py.
+    optimizer, scheduler = make_optimizer(model, args.lr, args.weight_decay, args.epochs)
+    # Plain voxel-wise cross-entropy, no Dice term — as the pooled U-Net.
     ce_loss = torch.nn.CrossEntropyLoss()
 
-    def criterion(outputs, labels_single):
-        return ce_loss(outputs, labels_single[:, 0])
+    # Soft targets: with dataloader_crop the label is the fraction of each
+    # voxel inside the annotator's contour (organ_labels.to_soft_target).
+    def criterion(outputs, labels):
+        return ce_loss(outputs, to_soft_target(labels, args.organ))
+
+    def predict_softmax(images):
+        return torch.softmax(model(images), dim=1)
 
     fieldnames = [
         "run_id", "experiment", "epoch", "annotator",
         "lr", "batch", "dropout", "num_res_units", "channels",
-        "train_loss", "val_loss",
+        "train_loss", "val_loss", "val_bce", "val_mse",
         "dice_prostate", "dice_rectum", "dice_urethra",
         "is_best",
     ]
 
-    best_val_loss = float("inf")
-    no_improve    = 0
-    global_step   = 0
+    def save(path, epoch, **extra):
+        torch.save({
+            "epoch":            epoch,
+            "model_state_dict": model.state_dict(),
+            "annotator":        args.annotator,
+            "organ":            args.organ,
+            "out_channels":     num_classes(args.organ),
+            "channels":         args.channels,
+            "num_res_units":    args.num_res_units,
+            "dropout":          args.dropout,
+            "norm":             args.norm,
+            **extra,
+        }, path)
+
+    best_val    = float("inf")
+    no_improve  = 0
+    global_step = 0
 
     # -------------------------------------------------
-    # Training loop
+    # Training loop (epochs counted from 1)
     # -------------------------------------------------
     try:
-        for epoch in range(args.epochs):
+        for epoch in range(1, args.epochs + 1):
 
             # ---- TRAIN ----
             model.train()
             train_loss = 0.0
-            pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs} [Train]")
+            pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{args.epochs} [Train]")
             for batch in pbar:
-                images        = batch["image"].to(device, non_blocking=True)
-                labels        = batch["label"].to(device, non_blocking=True)
-                labels_single = convert_labels(labels)
+                images = batch["image"].to(device, non_blocking=True)
+                labels = batch["label"].to(device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
                 outputs = model(images)
-                loss    = criterion(outputs, labels_single)
+                loss    = criterion(outputs, labels)
                 loss.backward()
                 optimizer.step()
 
@@ -246,42 +289,32 @@ if __name__ == "__main__":
                 pbar.set_postfix({"loss": f"{loss.item():.4f}"})
 
             train_loss /= len(train_loader.dataset)
+            lr_now = optimizer.param_groups[0]["lr"]
+            scheduler.step()
 
-            # ---- VAL ----
+            if not is_val_epoch(epoch, args.epochs, args.val_every):
+                experiment.log_metrics({"train_loss": train_loss, "learning_rate": lr_now}, step=epoch)
+                print(f"[{args.annotator}] Epoch {epoch} | Train {train_loss:.5f} | lr {lr_now:.2e}")
+                continue
+
+            # ---- VAL: whole volumes vs this annotator's masks ----
             model.eval()
-            val_loss   = 0.0
-            stats      = empty_stats()
-            with torch.no_grad():
-                for batch in tqdm(val_loader, desc=f"Epoch {epoch+1}/{args.epochs} [Val]"):
-                    images        = batch["image"].to(device, non_blocking=True)
-                    labels        = batch["label"].to(device, non_blocking=True)
-                    labels_single = convert_labels(labels)
-
-                    outputs = model(images)
-                    loss    = criterion(outputs, labels_single)
-                    val_loss += loss.item() * images.size(0)
-
-                    preds = torch.argmax(outputs, dim=1, keepdim=True)
-                    update_dice_stats(stats, preds, labels_single)
-
-            val_loss /= len(val_loader.dataset)
-            scheduler.step(val_loss)
-
-            dice = dice_from_stats(stats)
+            val = validate_patients(predict_softmax, tqdm(val_loader, desc=f"Epoch {epoch} [Val]"),
+                                    args.organ, device)
+            dice = {o: val.get(f"dice_{o}", float("nan")) for o in ALL_ORGANS}
 
             experiment.log_metrics({
                 "train_loss":    train_loss,
-                "val_loss":      val_loss,
-                "dice_prostate": dice["prostate"],
-                "dice_rectum":   dice["rectum"],
-                "dice_urethra":  dice["urethra"],
-                "learning_rate": optimizer.param_groups[0]["lr"],
+                "val_bce":       val["bce"],
+                "val_mse":       val["mse"],
+                **{f"dice_{o}": d for o, d in dice.items() if d == d},
+                "learning_rate": lr_now,
             }, step=epoch)
 
             row = {
                 "run_id":        args.run_id or exp_name,
                 "experiment":    exp_name,
-                "epoch":         epoch + 1,
+                "epoch":         epoch,
                 "annotator":     args.annotator,
                 "lr":            args.lr,
                 "batch":         args.batch,
@@ -289,7 +322,9 @@ if __name__ == "__main__":
                 "num_res_units": args.num_res_units,
                 "channels":      args.channels,
                 "train_loss":    train_loss,
-                "val_loss":      val_loss,
+                "val_loss":      val[SELECT_ON],
+                "val_bce":       val["bce"],
+                "val_mse":       val["mse"],
                 "dice_prostate": dice["prostate"],
                 "dice_rectum":   dice["rectum"],
                 "dice_urethra":  dice["urethra"],
@@ -297,42 +332,28 @@ if __name__ == "__main__":
             }
 
             print(
-                f"[{args.annotator}] Epoch {epoch+1} | Train {train_loss:.4f} | Val {val_loss:.4f} | "
-                f"P={dice['prostate']:.4f}  R={dice['rectum']:.4f}  U={dice['urethra']:.4f}"
+                f"[{args.annotator}] Epoch {epoch} | Train {train_loss:.5f} | val BCE {val['bce']:.6f} | MSE {val['mse']:.6f} | "
+                f"P={dice['prostate']:.4f}  U={dice['urethra']:.4f} | lr {lr_now:.2e}"
             )
 
-            # ---- Save best ----
-            if val_loss < best_val_loss:
-                best_val_loss  = val_loss
+            save(os.path.join(checkpoint_dir, "last_model.pth"), epoch, val_bce=val["bce"], val_mse=val["mse"])
+            if val[SELECT_ON] < best_val:
+                best_val       = val[SELECT_ON]
                 no_improve     = 0
                 row["is_best"] = True
-
-                torch.save({
-                    "epoch":                epoch + 1,
-                    "model_state_dict":     model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "train_loss":           train_loss,
-                    "val_loss":             val_loss,
-                    "dice_prostate":        dice["prostate"],
-                    "dice_rectum":          dice["rectum"],
-                    "dice_urethra":         dice["urethra"],
-                }, os.path.join(checkpoint_dir, "best_model.pth"))
-
+                save(os.path.join(checkpoint_dir, "best_model.pth"), epoch,
+                     train_loss=train_loss, val_loss=val[SELECT_ON], val_bce=val["bce"], val_mse=val["mse"],
+                     dice_prostate=dice["prostate"], dice_rectum=dice["rectum"],
+                     dice_urethra=dice["urethra"])
                 with open(best_metrics_path, "w") as f:
                     json.dump(row, f, indent=2)
-
-                print("  New best model saved.")
+                print(f"  New best model saved (val {SELECT_ON.upper()} {best_val:.6f}).")
             else:
                 no_improve += 1
-                print(f"  No improvement {no_improve}/{args.patience}")
+                print(f"  No improvement {no_improve}/{args.patience} validations")
 
             append_metrics_row(metrics_path, row, fieldnames)
-
-            if (epoch + 1) % 5 == 0:
-                torch.save({
-                    "epoch":            epoch + 1,
-                    "model_state_dict": model.state_dict(),
-                }, os.path.join(checkpoint_dir, f"epoch_{epoch+1}.pth"))
+            save(os.path.join(checkpoint_dir, f"epoch_{epoch}.pth"), epoch, val_bce=val["bce"], val_mse=val["mse"])
 
             if no_improve >= args.patience:
                 print("Early stopping.")

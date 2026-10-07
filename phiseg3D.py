@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal, kl
 
-from probabilisticUNet import ConvBlock3D, soft_clamp
+from probabilisticUNet import ConvBlock3D, segm_probs, soft_clamp
 
 
 # -----------------------
@@ -366,8 +366,8 @@ class PHiSeg3D(nn.Module):
         self.prior_feats = self.prior.encode(patch)
         if training:
             assert segm is not None, "segm required during training"
-            segm_onehot = F.one_hot(segm.squeeze(1).long(), num_classes=self.num_classes)
-            segm_onehot = segm_onehot.permute(0, 4, 1, 2, 3).to(patch.dtype)
+            # class indices -> one-hot, or soft class probabilities as given
+            segm_onehot = segm_probs(segm, self.num_classes).to(patch.dtype)
             if self.layout == "original":
                 segm_onehot = segm_onehot - 0.5      # centred, as in the original
             self.posterior_feats = self.posterior.encode(torch.cat([patch, segm_onehot], dim=1))
@@ -432,7 +432,8 @@ class PHiSeg3D(nn.Module):
         logits = self.decode(self.z_posterior)
         self.reconstruction = logits[0]
 
-        target = segm.squeeze(1).long()
+        # class probabilities: one-hot, or soft targets (see segm_probs)
+        target = segm_probs(segm, self.num_classes)
         self.reconstruction_loss = F.cross_entropy(
             logits[0].float(), target, reduction="sum"
         ) / B
@@ -445,10 +446,8 @@ class PHiSeg3D(nn.Module):
                         logits[l].float(), target, reduction="sum"
                     ) / B
             else:
-                onehot = F.one_hot(target, num_classes=self.num_classes)
-                onehot = onehot.permute(0, 4, 1, 2, 3).float()
                 for l in range(1, len(logits)):
-                    soft = F.adaptive_avg_pool3d(onehot, logits[l].shape[2:])
+                    soft = F.adaptive_avg_pool3d(target, logits[l].shape[2:])
                     self.deep_sup_loss = self.deep_sup_loss + F.cross_entropy(
                         logits[l].float(), soft, reduction="sum"
                     ) / B

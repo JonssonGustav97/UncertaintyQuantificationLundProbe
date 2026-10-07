@@ -1,3 +1,4 @@
+import argparse
 import itertools
 import csv
 import json
@@ -6,6 +7,14 @@ import subprocess
 import sys
 from datetime import datetime
 from comet_settings import COMET_ENV
+from organ_labels import ORGAN_CHOICES, exp_tag
+
+# One network per organ (binary; the prostate whole): by default prostate, then
+# urethra. `--organs urethra` runs just one; `--organs multiclass` the old set-up.
+# Every other option is passed on to train_multiclass_ProbUnet.py.
+_cli = argparse.ArgumentParser()
+_cli.add_argument("--organs", nargs="+", default=["prostate", "urethra"], choices=ORGAN_CHOICES)
+cli, passthrough = _cli.parse_known_args()
 
 # -------------------------------------------------
 # Search space
@@ -14,12 +23,12 @@ learning_rate    = 1e-4
 betas            = [1]
 latent_dims      = [8]
 convs_fcombs     = [12]
-channels_options = ["16,32,64,128,256"]   # same as the UNet
+channels_options = ["16,32,64,128,256"]
 data_options     = ["crop"]   # "resize" (dataloaderV2) or "crop" (dataloader_crop)
-kl_warmup        = 10         # epochs for beta to ramp from 0 to its value
+kl_warmup        = 10
 
 jobs = list(itertools.product(
-    betas, latent_dims, convs_fcombs, channels_options, data_options,
+    cli.organs, betas, latent_dims, convs_fcombs, channels_options, data_options,
 ))
 
 metrics_dir      = "multirun_metrics"
@@ -48,14 +57,15 @@ def append_summary_row(row):
 
 print(f"Total experiments: {len(jobs)}")
 
-for i, (beta, latent_dim, convs_fcomb, channels, data) in enumerate(jobs):
+for i, (organ, beta, latent_dim, convs_fcomb, channels, data) in enumerate(jobs):
 
-    run_id   = f"probunet_{data}_run_{i+1:03d}"
+    run_id   = f"probunet_{data}{exp_tag(organ)}_run_{i+1:03d}"
     ch_name  = channels.replace(",", "x")
-    # Must match exp_name in train_multiclass_ProbUnet.py, which names the best-metrics file.
+    # Must match exp_name in train_multiclass_ProbUnet.py, which names the best-metrics
+    # file (beta is a float there, e.g. 1.0).
     exp_name = (
-        f"probunet{'_crop' if data == 'crop' else ''}"
-        f"_lr{learning_rate}_beta{beta}_latent{latent_dim}"
+        f"probunet{'_crop' if data == 'crop' else ''}{exp_tag(organ)}"
+        f"_lr{learning_rate}_beta{float(beta)}_latent{latent_dim}"
         f"_fcomb{convs_fcomb}_ch{ch_name}_ce"
     )
     tensorboard_dir = os.path.join(tensorboard_root, f"{run_id}_{exp_name}")
@@ -79,7 +89,9 @@ for i, (beta, latent_dim, convs_fcomb, channels, data) in enumerate(jobs):
         "--tensorboard_dir", tensorboard_dir,
         "--run_stamp",       run_stamp,
         "--kl_warmup",       str(kl_warmup),
+        "--organ",           organ,
     ]
+    cmd += passthrough
 
     env = os.environ.copy()
     env.update(COMET_ENV)

@@ -182,6 +182,18 @@ class Encoder3D(nn.Module):
         return self.layers(x)
 
 
+def segm_probs(segm, num_classes):
+    """Segmentation -> (B, num_classes, D, H, W) float class probabilities.
+
+    (B, 1, ...) class indices become one-hot; a (B, num_classes, ...) float
+    tensor is taken as it is — soft targets, e.g. organ_labels.to_soft_target
+    with the voxel fraction inside the contour. Used for the posterior input and
+    as the cross-entropy target (F.cross_entropy accepts probabilities)."""
+    if segm.is_floating_point() and segm.shape[1] == num_classes:
+        return segm.float()
+    return F.one_hot(segm.squeeze(1).long(), num_classes=num_classes).movedim(-1, 1).float()
+
+
 class AxisAlignedConvGaussian3D(nn.Module):
     """
     Encodes image (+ optional one-hot segmentation for posterior) into a
@@ -208,10 +220,8 @@ class AxisAlignedConvGaussian3D(nn.Module):
     def forward(self, image, segm=None):
         if self.posterior:
             assert segm is not None, "Posterior requires segmentation"
-            # segm: (B, 1, D, H, W) class indices -> one-hot (B, num_classes, D, H, W)
-            segm_onehot = F.one_hot(segm.squeeze(1).long(), num_classes=self.num_classes)
-            segm_onehot = segm_onehot.permute(0, 4, 1, 2, 3).float()
-            x = torch.cat([image, segm_onehot], dim=1)
+            # class indices -> one-hot, or soft class probabilities as given
+            x = torch.cat([image, segm_probs(segm, self.num_classes).to(image.dtype)], dim=1)
         else:
             x = image
 
@@ -384,9 +394,10 @@ class ProbabilisticUnet3D(nn.Module):
             z_posterior=z_posterior,
         )
 
-        # Class order matches convert_labels: 0=bg, 1=prostate, 2=rectum, 3=urethra
+        # Class order matches convert_labels: 0=bg, 1=prostate, 2=rectum, 3=urethra.
+        # The target may be soft (class probabilities), see segm_probs.
         self.reconstruction_loss = F.cross_entropy(
-            self.reconstruction.float(), segm.squeeze(1).long(), reduction="sum"
+            self.reconstruction.float(), segm_probs(segm, self.num_classes), reduction="sum"
         ) / segm.shape[0]
 
         self.reg_loss = (

@@ -10,6 +10,8 @@ from torch.utils.tensorboard import SummaryWriter
 import dataloaderV2
 import dataloader_crop
 from probabilisticUNet import ProbabilisticUnet3D
+from organ_labels import (ORGAN_CHOICES, ALL_ORGANS, num_classes, loader_target, exp_tag,
+                          to_class_index, to_soft_target, class_names as organ_class_names)
 from comet_ml import Experiment, ExistingExperiment
 
 
@@ -94,10 +96,19 @@ if __name__ == "__main__":
                              "gets its own folder.")
     parser.add_argument("--resume", type=str, default=None,
                         help="Checkpoint (.pth) to continue from, e.g. <run folder>/last.pth. "
-                             "All other arguments are taken from the checkpoint and the "
-                             "run continues in the same folder.")
+                             "All other arguments except --root_dir are taken from the "
+                             "checkpoint and the run continues in the same folder.")
+    parser.add_argument("--organ", type=str, default="multiclass", choices=ORGAN_CHOICES,
+                        help="multiclass: 4-class network (prostate without urethra). "
+                             "prostate / urethra / rectum: binary network for that organ "
+                             "(the prostate whole). See organ_labels.py.")
+    parser.add_argument("--root_dir", type=str,
+                        default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
+                        help="Folder with basePart/. Defaults to $LUNDPROBE_ROOT. The cache "
+                             "folder follows $LUNDPROBE_CACHE.")
 
     args = parser.parse_args()
+    root_dir = args.root_dir          # machine-specific: never taken from a checkpoint
 
     resume_ckpt = None
     if args.resume:
@@ -108,8 +119,10 @@ if __name__ == "__main__":
                 f"{resume_path} was saved before resume support was added "
                 "and has no training state; it cannot be resumed."
             )
-        args = argparse.Namespace(**resume_ckpt["args"])
+        # Runs from before --organ existed were multiclass.
+        args = argparse.Namespace(**{"organ": "multiclass", **resume_ckpt["args"]})
         args.resume = resume_path
+        args.root_dir = root_dir
     elif args.run_stamp is None:
         args.run_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -128,8 +141,6 @@ if __name__ == "__main__":
     grad_clip_max_norm = 1.0
     val_samples = 8
 
-    root_dir = r"F:\dataset\LundProbe\lund-probe"
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda" and not args.no_amp
 
@@ -139,7 +150,7 @@ if __name__ == "__main__":
     # -------------------------------------------------
     ch_str = "x".join(map(str, num_filters))
     exp_name = (
-        f"probunet{'_crop' if args.data == 'crop' else ''}"
+        f"probunet{'_crop' if args.data == 'crop' else ''}{exp_tag(args.organ)}"
         f"_lr{learning_rate}_beta{beta}_latent{latent_dim}"
         f"_fcomb{convs_fcomb}_ch{ch_str}_ce"
     )
@@ -177,12 +188,13 @@ if __name__ == "__main__":
         "epochs": num_epochs,
         "patience": patience,
         "data": args.data,
+        "organ": args.organ,
         "loss": "ce_sum + beta*kl",
         "amp": "bf16" if use_amp else "off",
-        "scheduler": "ReduceLROnPlateau(max mean fg dice)",
+        "scheduler": "ReduceLROnPlateau(min val loss)",
         "scheduler_factor": 0.5,
         "scheduler_patience": 10,
-        "selection_metric": f"mean fg dice, {val_samples} prior samples",
+        "selection_metric": "val loss (ELBO at full beta)",
     })
 
 
@@ -233,7 +245,7 @@ if __name__ == "__main__":
         num_workers=num_workers,
         dataset_type="basePart",
         min_annotations=1,
-        target_class=None,
+        target_class=loader_target(args.organ),
     )
 
     # -------------------------------------------------
@@ -241,7 +253,7 @@ if __name__ == "__main__":
     # -------------------------------------------------
     model_config = dict(
         input_channels=1,
-        num_classes=4,
+        num_classes=num_classes(args.organ),
         num_filters=num_filters,
         latent_dim=latent_dim,
         no_convs_fcomb=convs_fcomb,
@@ -253,22 +265,21 @@ if __name__ == "__main__":
 
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer,
-        mode='max',
+        mode='min',
         factor=0.5,
         patience=10,
         min_lr=1e-7,
     )
 
-    class_names = {
-        1: "prostate",
-        2: "rectum",
-        3: "urethra",
-    }
+    class_names = organ_class_names(args.organ)
 
     # -------------------------------------------------
-    # Early stopping
+    # Early stopping / model selection: validation loss (the ELBO, a proper
+    # objective), as the U-Nets use theirs. Dice of the prior samples is only
+    # logged: selecting on it favoured sharp, low-diversity checkpoints.
     # -------------------------------------------------
-    best_dice = -1.0
+    best_val_loss = float("inf")
+    best_dice = -1.0          # logged only
     epochs_without_improve = 0
     global_step = 0
     start_epoch = 0
@@ -276,13 +287,19 @@ if __name__ == "__main__":
     if resume_ckpt is not None:
         model.load_state_dict(resume_ckpt["model_state_dict"])
         optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
-        scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
         start_epoch = resume_ckpt["epoch"]
         best_dice = resume_ckpt["best_dice"]
-        epochs_without_improve = resume_ckpt["epochs_without_improve"]
         global_step = resume_ckpt["global_step"]
+        if "best_val_loss" in resume_ckpt:
+            scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
+            best_val_loss = resume_ckpt["best_val_loss"]
+            epochs_without_improve = resume_ckpt["epochs_without_improve"]
+        else:
+            # Run selected on Dice so far: its scheduler state and patience
+            # counter refer to Dice, so both start over on the loss.
+            print("Checkpoint selected on Dice; selection restarts on val loss.")
         print(f"Resumed from {args.resume} at epoch {start_epoch} "
-              f"(best dice {best_dice:.4f})")
+              f"(best val loss {best_val_loss:.4f})")
         del resume_ckpt
 
     def save_checkpoint(path, epoch, train_loss, val_loss, dice_mean):
@@ -296,6 +313,7 @@ if __name__ == "__main__":
             "args": {k: v for k, v in vars(args).items() if k != "resume"},
             "comet_key": experiment.get_key(),
             "best_dice": best_dice,
+            "best_val_loss": best_val_loss,
             "epochs_without_improve": epochs_without_improve,
             "global_step": global_step,
             "train_loss": train_loss,
@@ -329,15 +347,16 @@ if __name__ == "__main__":
                 images = batch["image"].to(device, non_blocking=True)
                 labels = batch["label"].to(device, non_blocking=True)
 
-                labels_single = convert_labels(labels)
+                labels_single = to_class_index(labels, args.organ)
+                target = to_soft_target(labels, args.organ)   # soft CE target / posterior input
 
                 optimizer.zero_grad(set_to_none=True)
 
                 model.beta = beta_at(global_step)
 
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    model.forward(images, labels_single, training=True)
-                    loss = model.elbo(labels_single)
+                    model.forward(images, target, training=True)
+                    loss = model.elbo(target)
 
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(
@@ -385,11 +404,12 @@ if __name__ == "__main__":
                 for batch in pbar_val:
                     images = batch["image"].to(device, non_blocking=True)
                     labels = batch["label"].to(device, non_blocking=True)
-                    labels_single = convert_labels(labels)
+                    labels_single = to_class_index(labels, args.organ)
+                    target = to_soft_target(labels, args.organ)   # soft CE target / posterior input
 
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        model.forward(images, labels_single, training=True)
-                        loss = model.elbo(labels_single)
+                        model.forward(images, target, training=True)
+                        loss = model.elbo(target)
                         val_loss += loss.item() * images.size(0)
 
                         val_kls.append(model.kl.item())
@@ -434,8 +454,11 @@ if __name__ == "__main__":
                 for cid in class_names
             }
             dice_mean = sum(dice_per_class.values()) / len(dice_per_class)
+            # By organ name; organs this run does not segment are NaN.
+            dice_by_organ = {o: float("nan") for o in ALL_ORGANS}
+            dice_by_organ.update({class_names[c]: d for c, d in dice_per_class.items()})
 
-            scheduler.step(dice_mean)
+            scheduler.step(val_loss)
 
             writer.add_scalar("Loss/train", train_loss, epoch)
             writer.add_scalar("Loss/validate", val_loss, epoch)
@@ -447,9 +470,7 @@ if __name__ == "__main__":
             experiment.log_metrics({
                 "train_loss": train_loss,
                 "val_loss": val_loss,
-                "dice_prostate": dice_per_class[1],
-                "dice_rectum": dice_per_class[2],
-                "dice_urethra": dice_per_class[3],
+                **{f"dice_{class_names[c]}": d for c, d in dice_per_class.items()},
                 "dice_mean": dice_mean,
                 "learning_rate": optimizer.param_groups[0]["lr"],
                 **latent_stats,
@@ -466,9 +487,9 @@ if __name__ == "__main__":
                 "channels": args.channels,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
-                "dice_prostate": dice_per_class[1],
-                "dice_rectum": dice_per_class[2],
-                "dice_urethra": dice_per_class[3],
+                "dice_prostate": dice_by_organ["prostate"],
+                "dice_rectum": dice_by_organ["rectum"],
+                "dice_urethra": dice_by_organ["urethra"],
                 "dice_mean": dice_mean,
                 **latent_stats,
                 "is_best": False,
@@ -479,9 +500,9 @@ if __name__ == "__main__":
                 f"Train {train_loss:.4f} | "
                 f"Val {val_loss:.4f} | "
                 f"Dice P/R/U: "
-                f"{dice_per_class[1]:.4f} / "
-                f"{dice_per_class[2]:.4f} / "
-                f"{dice_per_class[3]:.4f} | "
+                f"{dice_by_organ['prostate']:.4f} / "
+                f"{dice_by_organ['rectum']:.4f} / "
+                f"{dice_by_organ['urethra']:.4f} | "
                 f"mean {dice_mean:.4f}"
             )
             print(
@@ -496,9 +517,10 @@ if __name__ == "__main__":
             # -------------------------------------------------
             # Save best model
             # -------------------------------------------------
-            if dice_mean > best_dice:
+            best_dice = max(best_dice, dice_mean)
+            if val_loss < best_val_loss:
 
-                best_dice = dice_mean
+                best_val_loss = val_loss
                 epochs_without_improve = 0
                 metrics_row["is_best"] = True
 
