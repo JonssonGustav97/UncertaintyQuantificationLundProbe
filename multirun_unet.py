@@ -15,21 +15,30 @@ _cli = argparse.ArgumentParser()
 _cli.add_argument("--organs", nargs="+", default=["prostate", "urethra"], choices=ORGAN_CHOICES)
 _cli.add_argument("--dropouts", nargs="+", type=float, default=None,
                   help="Dropout values to train, e.g. --dropouts 0 0.1 (default: the list below).")
+# Loss = (1 - w) * CE + w * soft Dice loss; several values = one run each.
+_cli.add_argument("--dice_weights", nargs="+", type=float, default=[0.0],
+                  help="Dice loss weights w in [0, 1] to train, e.g. --dice_weights 0 0.25 0.5 "
+                       "(default 0: CE only).")
 cli, passthrough = _cli.parse_known_args()
 
 # -------------------------------------------------
 # Search space
 # -------------------------------------------------
-learning_rates   = [1e-3]                    # DrDryg: AdamW 1e-3, cosine (train_common.py)
+learning_rates   = [1e-3]                 
 batch_sizes      = [8]
-dropouts         = cli.dropouts if cli.dropouts is not None else [0.3]
-num_res_units    = [2]
+dropouts         = cli.dropouts if cli.dropouts is not None else [0.0, 0.1]
+# 0: MONAI's top layer is then a plain conv. With residual units it ends in
+# norm + ReLU on the 2 output channels, which caps the prostate interior at the
+# final bias (P ~0.9); the res2 models have that cap.
+num_res_units    = [0]
 channels_options = ["32,64,128,256,512"]   # was "16,32,64,128,256"
 data_options     = ["crop"]   # "resize" (dataloaderV2) or "crop" (dataloader_crop)
 
+dice_weights     = cli.dice_weights
+
 jobs = list(itertools.product(
     cli.organs, learning_rates, batch_sizes, dropouts, num_res_units, channels_options,
-    data_options,
+    data_options, dice_weights,
 ))
 
 metrics_dir  = "multirun_unet_metrics"
@@ -41,11 +50,21 @@ summary_fieldnames = [
     "lr", "batch", "dropout", "num_res_units", "channels",
     "train_loss", "val_loss",
     "dice_prostate", "dice_rectum", "dice_urethra",
+    "dice_weight",
 ]
 
 
 def append_summary_row(row):
     exists = os.path.exists(summary_path)
+    if exists:
+        # Written before new columns existed: rewrite with the current header.
+        with open(summary_path, newline="") as f:
+            old = list(csv.DictReader(f))
+        if old and not set(summary_fieldnames) <= set(old[0]):
+            with open(summary_path, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=summary_fieldnames, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(old)
     with open(summary_path, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=summary_fieldnames)
         if not exists:
@@ -55,7 +74,7 @@ def append_summary_row(row):
 
 print(f"Total experiments: {len(jobs)}")
 
-for i, (organ, lr, batch, dropout, res_units, channels, data) in enumerate(jobs):
+for i, (organ, lr, batch, dropout, res_units, channels, data, dice_w) in enumerate(jobs):
     run_id   = f"unet_{data}{exp_tag(organ)}_run_{i+1:03d}"
     ch_name  = channels.replace(",", "x")
     # Must match exp_name in train_UNet.py, which names the best-metrics file.
@@ -64,6 +83,7 @@ for i, (organ, lr, batch, dropout, res_units, channels, data) in enumerate(jobs)
         f"_lr{lr}_batch{batch}"
         f"_dropout{dropout}_res{res_units}_ch{ch_name}"
         f"_ce_in"                                  # instance norm
+        f"{f'_dice{dice_w}' if dice_w > 0 else ''}"
     )
 
     print(f"\n[{i+1}/{len(jobs)}] {exp_name}")
@@ -81,6 +101,7 @@ for i, (organ, lr, batch, dropout, res_units, channels, data) in enumerate(jobs)
         "--metrics_dir",   metrics_dir,
         "--data",          data,
         "--organ",         organ,
+        "--dice_weight",   str(dice_w),
     ]
     # Anything else given to this script is passed on, e.g. `--root_dir ...`.
     cmd += passthrough

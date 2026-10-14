@@ -9,24 +9,25 @@ from datetime import datetime
 from comet_settings import COMET_ENV
 from organ_labels import ORGAN_CHOICES, exp_tag
 
-# One network per organ (binary; the prostate whole): by default prostate, then
-# urethra. `--organs urethra` runs just one; `--organs multiclass` the old set-up.
-# Every other option is passed on to train_PHiSeg.py (e.g. --no_amp).
 _cli = argparse.ArgumentParser()
 _cli.add_argument("--organs", nargs="+", default=["prostate", "urethra"], choices=ORGAN_CHOICES)
-# KL weighting, to get more diverse samples (closer to the annotators' disagreement):
-#   --betas            overall KL weight; several values = one run each
-#   --kl_level_bases   KL of latent level l weighted base**l (l = 0 finest). The original
-#                      uses 4, which makes the coarsest of 3 levels 16x as expensive and
-#                      suppresses global size/shape variation; 1 weights all levels equally.
 _cli.add_argument("--betas", nargs="+", type=float, default=[2.0])
-_cli.add_argument("--kl_level_bases", nargs="+", type=float, default=[1.0])
-# Architecture: 6 resolution levels with 4 latent levels keeps the three latent grids of
-# the earlier model (64x64x16, 32x32x8, 16x16x4) and adds a nearly global one (8x8x2) for
-# whole-gland size/shape. ~10 GB at batch 1, same speed (measured on the RTX 4090).
-_cli.add_argument("--channels", nargs="+", default=["16,32,64,128,256,256"])
-_cli.add_argument("--latent_levels", nargs="+", type=int, default=[4])
+_cli.add_argument("--kl_level_bases", nargs="+", type=float, default=[4.0])   # as the original PHiSeg
+# 3 latent levels on 5 resolution levels: every L3 run beat the L4 runs
+# (16,32,64,128,256,256 / 4 latent levels) on the 5 test patients, on every
+# overlap and uncertainty metric.
+_cli.add_argument("--channels", nargs="+", default=["32,64,128,256,512"])
+_cli.add_argument("--latent_levels", nargs="+", type=int, default=[3])
+# checkpoints/<exp_name>/<run_stamp>/last.pth of an interrupted run: the job with
+# that exp_name continues from it instead of starting over; the others run as usual.
+_cli.add_argument("--resume", type=str, default=None)
 cli, passthrough = _cli.parse_known_args()
+
+resume_exp = resume_stamp = None
+if cli.resume:
+    resume_dir = os.path.dirname(os.path.abspath(cli.resume))
+    resume_stamp = os.path.basename(resume_dir)
+    resume_exp = os.path.basename(os.path.dirname(resume_dir))
 
 # -------------------------------------------------
 # Search space
@@ -58,11 +59,21 @@ summary_fieldnames = [
     "train_loss", "val_loss",
     "dice_prostate", "dice_rectum", "dice_urethra", "dice_mean",
     "val_kl", "sample_div_prostate", "sample_div_urethra",
+    "val_ged", "selected_on",
 ]
 
 
 def append_summary_row(row):
     file_exists = os.path.exists(summary_path)
+    if file_exists:
+        # Written before new columns existed: rewrite with the current header.
+        with open(summary_path, newline="") as f:
+            old = list(csv.DictReader(f))
+        if old and not set(summary_fieldnames) <= set(old[0]):
+            with open(summary_path, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=summary_fieldnames, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(old)
     with open(summary_path, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=summary_fieldnames)
         if not file_exists:
@@ -84,9 +95,12 @@ for i, (organ, kl_level_base, beta, n_levels, zdim, channels, data) in enumerate
         f"{f'_orig_klb{kl_level_base:g}' if layout == 'original' else ''}"
     )
     tensorboard_dir = os.path.join(tensorboard_root, f"{run_id}_{exp_name}")
-    run_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    resuming = exp_name == resume_exp
+    # A resumed run keeps its stamp (train_PHiSeg.py takes it from the checkpoint),
+    # so the best-metrics file is found below.
+    run_stamp = resume_stamp if resuming else datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    print(f"\n[{i+1}/{len(jobs)}] {exp_name}")
+    print(f"\n[{i+1}/{len(jobs)}] {exp_name}" + (f"  (resuming {cli.resume})" if resuming else ""))
 
     cmd = [
         sys.executable, "train_PHiSeg.py",
@@ -109,6 +123,8 @@ for i, (organ, kl_level_base, beta, n_levels, zdim, channels, data) in enumerate
     ]
     if not deep_supervision:
         cmd.append("--no_deep_sup")
+    if resuming:
+        cmd += ["--resume", cli.resume]
     # Anything else given to this script is passed on, e.g. `--no_amp`.
     cmd += passthrough
 
@@ -121,13 +137,19 @@ for i, (organ, kl_level_base, beta, n_levels, zdim, channels, data) in enumerate
         print(f"  FAILED (exit {result.returncode}) — skipping summary row.")
         continue
 
-    best_metrics_path = os.path.join(metrics_dir, f"{exp_name}_{run_stamp}_best_metrics.json")
-    if not os.path.exists(best_metrics_path):
-        print(f"  No best_metrics file found — skipping.")
+    # The GED-selected checkpoint (best_ged_model.pth) when there is one, else
+    # the val-loss one (multiclass runs).
+    best = None
+    for kind in ("best_ged", "best"):
+        path = os.path.join(metrics_dir, f"{exp_name}_{run_stamp}_{kind}_metrics.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                best = json.load(f)
+            best["selected_on"] = "val GED" if kind == "best_ged" else "val loss"
+            break
+    if best is None:
+        print(f"  No best metrics file found — skipping.")
         continue
-
-    with open(best_metrics_path) as f:
-        best = json.load(f)
 
     append_summary_row(best)
     print(

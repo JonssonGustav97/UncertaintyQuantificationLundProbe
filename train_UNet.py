@@ -95,6 +95,17 @@ def empty_stats():
     return {cid: {"intersection": 0.0, "denominator": 0.0} for cid in CLASS_IDS}
 
 
+def soft_dice_loss(probs, target, eps=1e-6):
+    """1 - soft Dice of the softmax against the (soft) target, per foreground
+    class (background left out), summed over the whole batch and averaged over
+    the classes. Batch-level sums keep it stable when a crop holds little organ."""
+    p, t = probs[:, 1:], target[:, 1:]
+    dims = (0, *range(2, p.dim()))
+    inter = (p * t).sum(dims)
+    denom = p.sum(dims) + t.sum(dims)
+    return 1 - ((2 * inter + eps) / (denom + eps)).mean()
+
+
 # -------------------------------------------------
 # CSV helper
 # -------------------------------------------------
@@ -123,7 +134,7 @@ if __name__ == "__main__":
     parser.add_argument("--epochs",        type=int,   default=EPOCHS,
                         help="Also the length of the cosine lr schedule.")
     parser.add_argument("--patience",      type=int,   default=VAL_PATIENCE,
-                        help="Early stopping: validations (= epochs) without improvement of the val BCE.")
+                        help="Early stopping: validations (= epochs) without improvement of the val loss.")
     parser.add_argument("--val_every",     type=int,   default=VAL_EVERY)
     parser.add_argument("--dropout",       type=float, default=0.3)
     parser.add_argument("--norm",          type=str,   default="instance", choices=["instance", "batch"],
@@ -147,7 +158,11 @@ if __name__ == "__main__":
                              "prostate / urethra / rectum: one binary network for that organ "
                              "(the prostate whole). See organ_labels.py.")
     parser.add_argument("--num_workers",   type=int,   default=8)
+    parser.add_argument("--dice_weight",   type=float, default=0.0,
+                        help="Loss = (1 - w) * CE + w * soft Dice loss. 0 (default): CE only.")
     args = parser.parse_args()
+    if not 0.0 <= args.dice_weight <= 1.0:
+        parser.error("--dice_weight must be in [0, 1]")
 
     channels = tuple(int(c.strip()) for c in args.channels.split(","))
     strides  = (2,) * (len(channels) - 1)
@@ -165,6 +180,8 @@ if __name__ == "__main__":
         f"_lr{args.lr}_batch{args.batch}"
         f"_dropout{args.dropout}_res{args.num_res_units}_ch{ch_str}"
         f"_ce{'_in' if args.norm == 'instance' else ''}"
+        # CE-only runs keep their old names.
+        f"{f'_dice{args.dice_weight}' if args.dice_weight > 0 else ''}"
     )
     checkpoint_dir = os.path.join("checkpoints", exp_name)
     os.makedirs(checkpoint_dir, exist_ok=True)
@@ -196,10 +213,12 @@ if __name__ == "__main__":
         "epochs":        args.epochs,
         "patience":      f"{args.patience} validations",
         "val_every":     args.val_every,
-        "selection":     "val BCE vs rater mean (whole volumes), every epoch",
+        "selection":     "val loss ((1 - w) BCE + w Dice loss) vs rater mean (whole volumes), every epoch",
         "data":          args.data,
         "organ":         args.organ,
-        "loss":          "ce (soft target)",
+        "loss":          ("ce (soft target)" if args.dice_weight == 0 else
+                          f"{1 - args.dice_weight:g} * ce + {args.dice_weight:g} * soft dice (soft target)"),
+        "dice_weight":   args.dice_weight,
         "image":         "T2 / median body intensity",
     })
 
@@ -236,13 +255,19 @@ if __name__ == "__main__":
     ).to(device)
 
     optimizer, scheduler = make_optimizer(model, args.lr, args.weight_decay, args.epochs)
-    # Plain voxel-wise cross-entropy, no Dice term.
+    # Voxel-wise cross-entropy, plus a soft Dice term when --dice_weight > 0:
+    # (1 - w) * CE + w * Dice loss.
     ce_loss = torch.nn.CrossEntropyLoss()
+    w_dice  = args.dice_weight
 
     # Soft targets: with dataloader_crop the label is the fraction of each
     # voxel inside the annotator's contour (organ_labels.to_soft_target).
     def criterion(outputs, labels):
-        return ce_loss(outputs, to_soft_target(labels, args.organ))
+        target = to_soft_target(labels, args.organ)
+        loss = (1 - w_dice) * ce_loss(outputs, target)
+        if w_dice > 0:
+            loss = loss + w_dice * soft_dice_loss(torch.softmax(outputs, dim=1), target)
+        return loss
 
     def predict_softmax(images):
         return torch.softmax(forward_padded(model, images, pad_multiple), dim=1)
@@ -265,6 +290,7 @@ if __name__ == "__main__":
             "num_res_units":    args.num_res_units,
             "dropout":          args.dropout,
             "norm":             args.norm,
+            "dice_weight":      args.dice_weight,
             **extra,
         }, path)
 
@@ -311,11 +337,16 @@ if __name__ == "__main__":
             val = validate_patients(predict_softmax, tqdm(val_loader, desc=f"Epoch {epoch} [Val]"),
                                     args.organ, device)
             dice = {o: val.get(f"dice_{o}", float("nan")) for o in ALL_ORGANS}
+            # Validation loss = the training loss against the rater mean:
+            # (1 - w) * BCE + w * Dice loss (w = 0: the BCE alone, as before).
+            val_loss = (1 - w_dice) * val[SELECT_ON] + w_dice * val["dice_loss"]
 
             experiment.log_metrics({
                 "train_loss":    train_loss,
                 "val_bce":       val["bce"],
                 "val_mse":       val["mse"],
+                "val_dice_loss": val["dice_loss"],
+                "val_loss":      val_loss,
                 **{f"dice_{o}": d for o, d in dice.items() if d == d},
                 "learning_rate": lr_now,
             }, step=epoch)
@@ -330,7 +361,7 @@ if __name__ == "__main__":
                 "num_res_units": args.num_res_units,
                 "channels":      args.channels,
                 "train_loss":    train_loss,
-                "val_loss":      val[SELECT_ON],
+                "val_loss":      val_loss,
                 "val_bce":       val["bce"],
                 "val_mse":       val["mse"],
                 "dice_prostate": dice["prostate"],
@@ -340,22 +371,23 @@ if __name__ == "__main__":
             }
 
             print(
-                f"Epoch {epoch} | Train {train_loss:.5f} | val BCE {val['bce']:.6f} | MSE {val['mse']:.6f} | "
+                f"Epoch {epoch} | Train {train_loss:.5f} | val loss {val_loss:.6f} | BCE {val['bce']:.6f} | "
+                f"Dice loss {val['dice_loss']:.4f} | MSE {val['mse']:.6f} | "
                 f"P={dice['prostate']:.4f}  U={dice['urethra']:.4f} | lr {lr_now:.2e}"
             )
 
             save(os.path.join(checkpoint_dir, "last_model.pth"), epoch, val_bce=val["bce"], val_mse=val["mse"])
-            if val[SELECT_ON] < best_val:
-                best_val       = val[SELECT_ON]
+            if val_loss < best_val:
+                best_val       = val_loss
                 no_improve     = 0
                 row["is_best"] = True
                 save(os.path.join(checkpoint_dir, "best_model.pth"), epoch,
-                     train_loss=train_loss, val_loss=val[SELECT_ON], val_bce=val["bce"], val_mse=val["mse"],
-                     dice_prostate=dice["prostate"], dice_rectum=dice["rectum"],
+                     train_loss=train_loss, val_loss=val_loss, val_bce=val["bce"], val_mse=val["mse"],
+                     val_dice_loss=val["dice_loss"], dice_prostate=dice["prostate"], dice_rectum=dice["rectum"],
                      dice_urethra=dice["urethra"])
                 with open(best_metrics_path, "w") as f:
-                    json.dump(row, f, indent=2)
-                print(f"  New best model saved (val {SELECT_ON.upper()} {best_val:.6f}).")
+                    json.dump({**row, "dice_weight": args.dice_weight, "val_dice_loss": val["dice_loss"]}, f, indent=2)
+                print(f"  New best model saved (val loss {best_val:.6f}).")
             else:
                 no_improve += 1
                 print(f"  No improvement {no_improve}/{args.patience} validations")

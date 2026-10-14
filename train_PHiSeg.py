@@ -1,5 +1,6 @@
 import os
 import argparse
+import csv
 import json
 from datetime import datetime
 import torch
@@ -25,6 +26,61 @@ def mean_pairwise_dice(masks, eps=1e-6):
     dice = (2 * inter + eps) / (sizes[:, None] + sizes[None, :] + eps)
     iu = torch.triu_indices(len(flat), len(flat), offset=1)
     return dice[iu[0], iu[1]].mean().item()
+
+
+def ged_iou(samples, observers, eps=1e-6):
+    """D^2_GED between binary masks (S, ...) and (N, ...) with d = 1 - IoU and
+    self-pairs left out of the within-set terms - the estimator of
+    evaluate_all.generalized_energy_distance (two empty masks: distance 0)."""
+    def dist(x, y):
+        inter = x @ y.T
+        union = x.sum(1)[:, None] + y.sum(1)[None, :] - inter
+        return 1 - (inter + eps) / (union + eps)
+
+    def within(x):
+        if len(x) < 2:
+            return 0.0
+        d = dist(x, x)
+        return ((d.sum() - d.diagonal().sum()) / (len(x) * (len(x) - 1))).item()
+
+    a, b = samples.flatten(1).float(), observers.flatten(1).float()
+    return 2 * dist(a, b).mean().item() - within(a) - within(b)
+
+
+@torch.no_grad()
+def validate_ged(model, loader, organ, n_samples, device, use_amp):
+    """Mean GED over the validation patients: n_samples prior samples against
+    every annotator of the patient, both binarised at 0.5 (as evaluate_all).
+    This is the selection criterion of the original PHiSeg
+    (baumgach/PHiSeg-code: model_best_ged, the checkpoint its test script loads)."""
+    model.eval()
+    geds = []
+    for batch in tqdm(loader, desc="          [Val GED]"):
+        images = batch["image"].to(device, non_blocking=True)
+        observers = batch[organ][0, :, 0].to(device) >= 0.5          # (N, H, W, D)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            model.forward(images, training=False)
+            samples = torch.stack([
+                torch.softmax(model.sample().float(), dim=1)[0, 1] >= 0.5
+                for _ in range(n_samples)
+            ])                                                        # (S, H, W, D)
+        geds.append(ged_iou(samples, observers))
+    return sum(geds) / len(geds)
+
+
+def upgrade_metrics_header(path, fieldnames):
+    """A metrics CSV written before new columns existed (resumed run): rewrite
+    it with the current header, new columns empty, so appended rows line up."""
+    if not os.path.exists(path):
+        return
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    if rows and set(fieldnames) <= set(rows[0]):
+        return
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
 
 
 if __name__ == "__main__":
@@ -93,6 +149,15 @@ if __name__ == "__main__":
                         help="multiclass: 4-class network (prostate without urethra). "
                              "prostate / urethra / rectum: binary network for that organ "
                              "(the prostate whole). See organ_labels.py.")
+    parser.add_argument("--select", type=str, default="ged", choices=["ged", "loss"],
+                        help="What early stopping follows. ged (default, as the original "
+                             "PHiSeg): GED of prior samples against all annotators of each "
+                             "validation patient. loss: the validation ELBO. Both best "
+                             "checkpoints are always kept: best_ged_model.pth and "
+                             "best_model.pth (val loss). GED needs a binary --organ.")
+    parser.add_argument("--ged_samples", type=int, default=9,
+                        help="Prior samples per validation patient for the GED "
+                             "(9, as in the evaluation).")
 
     args = parser.parse_args()
     # Machine-specific locations: always from this invocation, never from a checkpoint.
@@ -102,10 +167,11 @@ if __name__ == "__main__":
     if args.resume:
         resume_path = args.resume
         resume_ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
-        # Runs from before --layout / --organ existed: "finest" layout, unweighted
-        # KL, multiclass.
+        # Runs from before --layout / --organ / --select existed: "finest" layout,
+        # unweighted KL, multiclass, early stopping on the val loss.
         args = argparse.Namespace(**{"layout": "finest", "kl_level_base": 1.0,
-                                     "organ": "multiclass", **resume_ckpt["args"]})
+                                     "organ": "multiclass", "select": "loss",
+                                     "ged_samples": 9, **resume_ckpt["args"]})
         args.resume = resume_path
         vars(args).update(locations)
     elif args.run_stamp is None:
@@ -119,6 +185,12 @@ if __name__ == "__main__":
     num_filters = [int(c) for c in args.channels.split(",")]
     patience = args.patience
     run_id = args.run_id
+
+    # GED is computed per organ against that organ's annotators: binary networks only.
+    use_ged = args.organ != "multiclass"
+    if args.select == "ged" and not use_ged:
+        print("--select ged needs a binary --organ; early stopping follows the val loss.")
+        args.select = "loss"
 
     num_workers = 8
     grad_clip_max_norm = 1.0
@@ -194,7 +266,9 @@ if __name__ == "__main__":
         "scheduler": "ReduceLROnPlateau(min val loss)",
         "scheduler_factor": 0.5,
         "scheduler_patience": 10,
-        "selection_metric": "val loss (ELBO at full beta)",
+        "selection_metric": ("val GED (1 - IoU, prior samples vs all annotators)"
+                             if args.select == "ged" else "val loss (ELBO at full beta)"),
+        "ged_samples": args.ged_samples,
     })
 
     metrics_dir = args.metrics_dir or checkpoint_dir
@@ -202,6 +276,7 @@ if __name__ == "__main__":
 
     metrics_path = os.path.join(metrics_dir, f"{exp_name}_{run_stamp}_metrics.csv")
     best_metrics_path = os.path.join(metrics_dir, f"{exp_name}_{run_stamp}_best_metrics.json")
+    best_ged_metrics_path = os.path.join(metrics_dir, f"{exp_name}_{run_stamp}_best_ged_metrics.json")
 
     if args.tensorboard_dir:
         tensorboard_dir = os.path.join(args.tensorboard_dir, run_stamp)
@@ -219,7 +294,9 @@ if __name__ == "__main__":
         "val_kl", "val_kl_spread", *kl_level_names,
         *[f"sample_div_{o}" for o in ALL_ORGANS],
         "is_best",
+        "val_ged", "is_best_ged",
     ]
+    upgrade_metrics_header(metrics_path, metrics_fieldnames)
 
     # -------------------------------------------------
     # Data
@@ -235,6 +312,11 @@ if __name__ == "__main__":
         target_class=loader_target(args.organ),
         cache_root=args.cache_dir,
     )
+    # One item per validation patient with every annotator's mask, for the GED.
+    ged_loader = None
+    if use_ged:
+        ged_loader = (dataloader_crop if args.data == "crop" else dataloaderV2).get_val_patient_loader(
+            root_dir, organs=(args.organ,), cache_root=args.cache_dir, num_workers=num_workers)
 
     # -------------------------------------------------
     # Model
@@ -265,12 +347,18 @@ if __name__ == "__main__":
     class_names = organ_class_names(args.organ)
 
     # -------------------------------------------------
-    # Early stopping / model selection / resume: validation loss (the ELBO, a
-    # proper objective), as the U-Nets use theirs. Dice of the prior samples is
-    # only logged: selecting on it favoured late epochs whose samples had
-    # converged (sample diversity 0.15 -> 0.095 for the prostate).
+    # Model selection: two best checkpoints are kept.
+    #   best_ged_model.pth  lowest val GED (binary organs), as the original
+    #                       PHiSeg selects its model - the one to evaluate.
+    #   best_model.pth      lowest val loss (the ELBO). Dominated by the summed
+    #                       CE, it keeps improving the segmentation while the
+    #                       samples converge (L4 run: sample diversity 0.13 at
+    #                       epoch 41 -> 0.085 at 153, uncertainty metrics worse).
+    # Early stopping follows --select; the LR schedule follows the val loss
+    # (smooth, where the GED is noisy). Dice of the prior samples is logged only.
     # -------------------------------------------------
     best_val_loss = float("inf")
+    best_val_ged = float("inf")
     best_dice = -1.0          # logged only
     epochs_without_improve = 0
     global_step = 0
@@ -282,6 +370,7 @@ if __name__ == "__main__":
         start_epoch = resume_ckpt["epoch"]
         best_dice = resume_ckpt["best_dice"]
         global_step = resume_ckpt["global_step"]
+        best_val_ged = resume_ckpt.get("best_val_ged", float("inf"))
         if "best_val_loss" in resume_ckpt:
             scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
             best_val_loss = resume_ckpt["best_val_loss"]
@@ -290,11 +379,14 @@ if __name__ == "__main__":
             # Run selected on Dice so far: its scheduler state and patience
             # counter refer to Dice, so both start over on the loss.
             print("Checkpoint selected on Dice; selection restarts on val loss.")
+        if resume_ckpt.get("select", "loss") != args.select:
+            # The patience counter refers to the other criterion.
+            epochs_without_improve = 0
         print(f"Resumed from {args.resume} at epoch {start_epoch} "
-              f"(best val loss {best_val_loss:.4f})")
+              f"(best val loss {best_val_loss:.4f}, best val GED {best_val_ged:.4f})")
         del resume_ckpt
 
-    def save_checkpoint(path, epoch, train_loss, val_loss, dice_mean):
+    def save_checkpoint(path, epoch, train_loss, val_loss, dice_mean, val_ged=float("nan")):
         torch.save({
             "epoch": epoch + 1,
             "model_state_dict": model.state_dict(),
@@ -306,10 +398,13 @@ if __name__ == "__main__":
             "comet_key": experiment.get_key(),
             "best_dice": best_dice,
             "best_val_loss": best_val_loss,
+            "best_val_ged": best_val_ged,
+            "select": args.select,
             "epochs_without_improve": epochs_without_improve,
             "global_step": global_step,
             "train_loss": train_loss,
             "val_loss": val_loss,
+            "val_ged": val_ged,
             "dice_mean": dice_mean,
         }, path)
 
@@ -445,6 +540,8 @@ if __name__ == "__main__":
                     })
 
             val_loss /= len(val_loader.dataset)
+            val_ged = (validate_ged(model, ged_loader, args.organ, args.ged_samples, device, use_amp)
+                       if use_ged else float("nan"))
 
             val_kl_t = torch.tensor(val_kls)
             kl_levels_mean = torch.tensor(val_kl_levels).mean(dim=0).tolist()
@@ -471,6 +568,8 @@ if __name__ == "__main__":
             writer.add_scalar("Loss/train", train_loss, epoch)
             writer.add_scalar("Loss/validate", val_loss, epoch)
             writer.add_scalar("Dice/val_mean", dice_mean, epoch)
+            if use_ged:
+                writer.add_scalar("GED/val", val_ged, epoch)
             present = {k: v for k, v in latent_stats.items() if v == v}     # drop NaN
             for name, value in present.items():
                 writer.add_scalar(f"Latent/{name}", value, epoch)
@@ -483,6 +582,7 @@ if __name__ == "__main__":
                 "dice_mean": dice_mean,
                 "learning_rate": optimizer.param_groups[0]["lr"],
                 **present,
+                **({"val_ged": val_ged} if use_ged else {}),
             }, step=epoch)
 
             metrics_row = {
@@ -502,6 +602,8 @@ if __name__ == "__main__":
                 "dice_mean": dice_mean,
                 **latent_stats,
                 "is_best": False,
+                "val_ged": val_ged,
+                "is_best_ged": False,
             }
 
             print(
@@ -513,6 +615,7 @@ if __name__ == "__main__":
                 f"{dice_by_organ['rectum']:.4f} / "
                 f"{dice_by_organ['urethra']:.4f} | "
                 f"mean {dice_mean:.4f}"
+                + (f" | GED {val_ged:.4f}" if use_ged else "")
             )
             print(
                 f"  Latent | KL {latent_stats['val_kl']:.2f} "
@@ -528,24 +631,32 @@ if __name__ == "__main__":
             # Save best model
             # -------------------------------------------------
             best_dice = max(best_dice, dice_mean)
-            if val_loss < best_val_loss:
-
+            loss_improved = val_loss < best_val_loss
+            ged_improved = use_ged and val_ged < best_val_ged
+            if loss_improved:
                 best_val_loss = val_loss
-                epochs_without_improve = 0
                 metrics_row["is_best"] = True
+            if ged_improved:
+                best_val_ged = val_ged
+                metrics_row["is_best_ged"] = True
+            improved = ged_improved if args.select == "ged" else loss_improved
+            epochs_without_improve = 0 if improved else epochs_without_improve + 1
 
-                best_path = os.path.join(checkpoint_dir, "best_model.pth")
-                save_checkpoint(best_path, epoch, train_loss, val_loss, dice_mean)
-
+            if loss_improved:
+                save_checkpoint(os.path.join(checkpoint_dir, "best_model.pth"),
+                                epoch, train_loss, val_loss, dice_mean, val_ged)
                 with open(best_metrics_path, "w") as f:
                     json.dump(metrics_row, f, indent=2)
-
-                print("New best model saved.")
-
-            else:
-                epochs_without_improve += 1
+                print("New best val loss: best_model.pth saved.")
+            if ged_improved:
+                save_checkpoint(os.path.join(checkpoint_dir, "best_ged_model.pth"),
+                                epoch, train_loss, val_loss, dice_mean, val_ged)
+                with open(best_ged_metrics_path, "w") as f:
+                    json.dump(metrics_row, f, indent=2)
+                print("New best val GED: best_ged_model.pth saved.")
+            if not improved:
                 print(
-                    f"No improvement for "
+                    f"No improvement of the val {args.select} for "
                     f"{epochs_without_improve}/{patience} epochs"
                 )
 
@@ -557,13 +668,13 @@ if __name__ == "__main__":
             # -------------------------------------------------
             save_checkpoint(
                 os.path.join(checkpoint_dir, "last.pth"),
-                epoch, train_loss, val_loss, dice_mean,
+                epoch, train_loss, val_loss, dice_mean, val_ged,
             )
 
             if (epoch + 1) % 5 == 0:
                 save_checkpoint(
                     os.path.join(checkpoint_dir, f"epoch_{epoch+1}.pth"),
-                    epoch, train_loss, val_loss, dice_mean,
+                    epoch, train_loss, val_loss, dice_mean, val_ged,
                 )
 
             # -------------------------------------------------
