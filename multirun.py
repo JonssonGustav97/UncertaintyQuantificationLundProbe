@@ -23,7 +23,7 @@ learning_rate    = 1e-4
 betas            = [1]
 latent_dims      = [8]
 convs_fcombs     = [12]
-channels_options = ["32,64,128,256,512"]   # as the latest ProbUNet runs and the U-Nets
+channels_options = ["32,64,128,256,512"]
 data_options     = ["crop"]   # "resize" (dataloaderV2) or "crop" (dataloader_crop)
 kl_warmup        = 10
 
