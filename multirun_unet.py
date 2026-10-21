@@ -19,19 +19,32 @@ _cli.add_argument("--dropouts", nargs="+", type=float, default=None,
 _cli.add_argument("--dice_weights", nargs="+", type=float, default=[0.0],
                   help="Dice loss weights w in [0, 1] to train, e.g. --dice_weights 0 0.25 0.5 "
                        "(default 0: CE only).")
+# basicunet: MONAI BasicUNet, without UNet's checkerboard (kernel 3 / stride 2
+# upsampling) and its capped output (see train_common.build_seg_net).
+_cli.add_argument("--arch", default="basicunet", choices=["unet", "basicunet"])
+# BasicUNet runs its convs at full resolution, which caps the batch twice:
+#  - Size: its top level holds batch x 80 x 256 x 256 x 64 values (64 upsampled +
+#    16 skip channels); from batch 7 on that is over 2^31 elements and the
+#    backward pass fails ("input tensor must fit into 32-bit index math").
+#    Batch 4: 1.3e9 elements, 18.4 GB with bf16 - the default (GH200, Arrhenius).
+#  - Memory on a 24 GB GPU (RTX 4090): use --batch 2, 0.31 s per step (9.5 GB,
+#    0.155 s per volume); batch 4 under train_UNet's 0.9 memory cap makes PyTorch
+#    free and re-allocate its cache every few steps (1.25 s per step).
+_cli.add_argument("--batch", type=int, default=4)
 cli, passthrough = _cli.parse_known_args()
 
 # -------------------------------------------------
 # Search space
 # -------------------------------------------------
-learning_rates   = [1e-3]                 
-batch_sizes      = [8]
+learning_rates   = [1e-3]
+batch_sizes      = [cli.batch]
 dropouts         = cli.dropouts if cli.dropouts is not None else [0.0, 0.1]
-# 0: MONAI's top layer is then a plain conv. With residual units it ends in
-# norm + ReLU on the 2 output channels, which caps the prostate interior at the
-# final bias (P ~0.9); the res2 models have that cap.
+# --arch unet only. 0: MONAI's top layer is then a plain conv. With residual
+# units it ends in norm + ReLU on the 2 output channels, which caps the prostate
+# interior at the final bias (P ~0.9); the res2 models have that cap.
 num_res_units    = [0]
-channels_options = ["32,64,128,256,512"]   # was "16,32,64,128,256"
+channels_options = (["16,64,128,256,512"] if cli.arch == "basicunet"   # see batch_sizes
+                    else ["32,64,128,256,512"])   # was "16,32,64,128,256"
 data_options     = ["crop"]   # "resize" (dataloaderV2) or "crop" (dataloader_crop)
 
 dice_weights     = cli.dice_weights
@@ -81,7 +94,8 @@ for i, (organ, lr, batch, dropout, res_units, channels, data, dice_w) in enumera
     exp_name = (
         f"unet{'_crop' if data == 'crop' else ''}{exp_tag(organ)}"
         f"_lr{lr}_batch{batch}"
-        f"_dropout{dropout}_res{res_units}_ch{ch_name}"
+        f"_dropout{dropout}"
+        f"{'_basic' if cli.arch == 'basicunet' else f'_res{res_units}'}_ch{ch_name}"
         f"_ce_in"                                  # instance norm
         f"{f'_dice{dice_w}' if dice_w > 0 else ''}"
     )
@@ -93,6 +107,7 @@ for i, (organ, lr, batch, dropout, res_units, channels, data, dice_w) in enumera
         "--lr",            str(lr),
         "--batch",         str(batch),
         "--dropout",       str(dropout),
+        "--arch",          cli.arch,
         "--num_res_units", str(res_units),
         "--channels",      channels,
         "--epochs",        "200",              # validation every epoch (BCE vs rater mean),

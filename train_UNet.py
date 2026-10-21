@@ -10,15 +10,15 @@ import torch
 import torch.nn.functional as F
 import torch.optim as optim
 from tqdm import tqdm
-from monai.networks.nets import UNet
 from comet_ml import Experiment
 
 import dataloaderV2
 import dataloader_crop
 from organ_labels import (ORGAN_CHOICES, ALL_ORGANS, class_names, num_classes,
                           loader_target, exp_tag, to_class_index, to_soft_target)
-from train_common import (LR, WEIGHT_DECAY, EPOCHS, VAL_EVERY, VAL_PATIENCE,
-                          make_optimizer, is_val_epoch, validate_patients, SELECT_ON)
+from train_common import (LR, WEIGHT_DECAY, EPOCHS, VAL_EVERY, VAL_PATIENCE, ARCHS,
+                          build_seg_net, make_optimizer, is_val_epoch, validate_patients,
+                          SELECT_ON)
 
 
 # -------------------------------------------------
@@ -139,7 +139,11 @@ if __name__ == "__main__":
     parser.add_argument("--dropout",       type=float, default=0.3)
     parser.add_argument("--norm",          type=str,   default="instance", choices=["instance", "batch"],
                         help="instance (as DrDryg) or batch (the earlier runs).")
-    parser.add_argument("--num_res_units", type=int,   default=2)
+    parser.add_argument("--arch",          type=str,   default="unet", choices=ARCHS,
+                        help="unet: MONAI UNet (the earlier runs). basicunet: MONAI BasicUNet, "
+                             "without UNet's checkerboard and capped output (train_common.build_seg_net).")
+    parser.add_argument("--num_res_units", type=int,   default=2,
+                        help="UNet only.")
     parser.add_argument("--channels",      type=str,   default="32,64,128,256,512",
                         help="Comma-separated UNet channel sizes, e.g. 32,64,128,256,512")
     parser.add_argument("--run_id",        type=str,   default=None)
@@ -158,6 +162,13 @@ if __name__ == "__main__":
                              "prostate / urethra / rectum: one binary network for that organ "
                              "(the prostate whole). See organ_labels.py.")
     parser.add_argument("--num_workers",   type=int,   default=8)
+    parser.add_argument("--no_amp",        action="store_true",
+                        help="Disable bf16 autocast (on by default on CUDA).")
+    parser.add_argument("--gpu_mem_fraction", type=float, default=0.9,
+                        help="Cap on PyTorch's share of the GPU memory. Below the cap PyTorch "
+                             "reuses its cache; without it the cache keeps growing and on "
+                             "Windows the driver spills it into system RAM (sysmem fallback), "
+                             "which slows training several times instead of raising out of memory.")
     parser.add_argument("--dice_weight",   type=float, default=0.0,
                         help="Loss = (1 - w) * CE + w * soft Dice loss. 0 (default): CE only.")
     args = parser.parse_args()
@@ -178,7 +189,8 @@ if __name__ == "__main__":
     exp_name = (
         f"unet_crop{exp_tag(args.organ)}"
         f"_lr{args.lr}_batch{args.batch}"
-        f"_dropout{args.dropout}_res{args.num_res_units}_ch{ch_str}"
+        f"_dropout{args.dropout}"
+        f"{'_basic' if args.arch == 'basicunet' else f'_res{args.num_res_units}'}_ch{ch_str}"
         f"_ce{'_in' if args.norm == 'instance' else ''}"
         # CE-only runs keep their old names.
         f"{f'_dice{args.dice_weight}' if args.dice_weight > 0 else ''}"
@@ -208,6 +220,7 @@ if __name__ == "__main__":
         "batch":         args.batch,
         "dropout":       args.dropout,
         "norm":          args.norm,
+        "arch":          args.arch,
         "num_res_units": args.num_res_units,
         "channels":      args.channels,
         "epochs":        args.epochs,
@@ -238,20 +251,27 @@ if __name__ == "__main__":
     print(f"Validation: {len(val_loader.dataset)} patients, every {args.val_every} epochs")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(args.gpu_mem_fraction)
+    use_amp = device.type == "cuda" and not args.no_amp
+    # bf16 needs Ampere (A100, RTX 30xx) or newer; older GPUs fail in cuBLAS.
+    if use_amp and not torch.cuda.is_bf16_supported():
+        print("bf16 not supported on this GPU - training in float32 instead.")
+        use_amp = False
+    print("AMP:", "bf16" if use_amp else "off (float32)")
+    experiment.log_parameter("amp", "bf16" if use_amp else "off")
 
     # -------------------------------------------------
     # Model
     # -------------------------------------------------
-    model = UNet(
-        spatial_dims=3,
+    model = build_seg_net(
+        args.arch,
         in_channels=1,
         out_channels=num_classes(args.organ),   # 4 (multiclass) or 2 (bg, organ)
         channels=channels,
-        strides=strides,
-        num_res_units=args.num_res_units,
         dropout=args.dropout,
-        act="relu",
         norm=args.norm,
+        num_res_units=args.num_res_units,
     ).to(device)
 
     optimizer, scheduler = make_optimizer(model, args.lr, args.weight_decay, args.epochs)
@@ -269,8 +289,13 @@ if __name__ == "__main__":
             loss = loss + w_dice * soft_dice_loss(torch.softmax(outputs, dim=1), target)
         return loss
 
+    # The network runs in bf16 under autocast; softmax and losses in float32.
+    def forward(images):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            return forward_padded(model, images, pad_multiple).float()
+
     def predict_softmax(images):
-        return torch.softmax(forward_padded(model, images, pad_multiple), dim=1)
+        return torch.softmax(forward(images), dim=1)
 
     fieldnames = [
         "run_id", "experiment", "epoch",
@@ -287,6 +312,7 @@ if __name__ == "__main__":
             "organ":            args.organ,
             "out_channels":     num_classes(args.organ),
             "channels":         args.channels,
+            "arch":             args.arch,
             "num_res_units":    args.num_res_units,
             "dropout":          args.dropout,
             "norm":             args.norm,
@@ -313,7 +339,7 @@ if __name__ == "__main__":
                 labels = batch["label"].to(device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
-                outputs = forward_padded(model, images, pad_multiple)
+                outputs = forward(images)
                 loss    = criterion(outputs, labels)
                 loss.backward()
                 optimizer.step()

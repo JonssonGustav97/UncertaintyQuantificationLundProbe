@@ -18,6 +18,9 @@ _cli.add_argument("--kl_level_bases", nargs="+", type=float, default=[4.0])   # 
 # overlap and uncertainty metric.
 _cli.add_argument("--channels", nargs="+", default=["32,64,128,256,512"])
 _cli.add_argument("--latent_levels", nargs="+", type=int, default=[3])
+# Latent dimensions per level: 2 as the original PHiSeg; more gives the samples
+# room to differ (the L3 b2 k4 model's spread is too small: bias ~0.74).
+_cli.add_argument("--zdims", nargs="+", type=int, default=[2])
 # checkpoints/<exp_name>/<run_stamp>/last.pth of an interrupted run: the job with
 # that exp_name continues from it instead of starting over; the others run as usual.
 _cli.add_argument("--resume", type=str, default=None)
@@ -35,7 +38,7 @@ if cli.resume:
 learning_rate    = 1e-4
 betas            = cli.betas
 latent_levels    = cli.latent_levels
-zdims            = [2]
+zdims            = cli.zdims
 channels_options = cli.channels
 data_options     = ["crop"]
 kl_warmup        = 0
