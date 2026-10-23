@@ -1,9 +1,8 @@
-"""Same data, splits and augmentation as dataloaderV2, but a fixed physical
-centre window instead of resizing the whole field of view.
+"""Data loading for every method: LUND-PROBE basePart (train / validation,
+80 / 20 split by patient) and extendedPart (test).
 
-dataloaderV2 resizes every volume to 256 x 256 x 64, so the voxel size depends
-on the scan (the native grid is 1024 x 1024 x 88 at 0.438 or 0.469 mm in-plane,
-2.5 mm slices). Here every volume is resampled to 1 x 1 x 2.5 mm and the central
+The native grid is 1024 x 1024 x 88 at 0.438 or 0.469 mm in-plane, 2.5 mm
+slices. Every volume is resampled to 1 x 1 x 2.5 mm and the central
 256 x 256 x 64 voxels are taken, i.e. a 256 x 256 x 160 mm box in the middle of
 the image regardless of where the prostate and urethra lie.
 
@@ -17,9 +16,8 @@ thresholded, for training targets and test annotations alike. Augmentation is
 in-plane (flip, rotation +-15 deg, scale +-10 %) with bilinear mask resampling.
 This follows DrDryg/lundprobe-uncertainty (docs/data.md).
 
-The cache lives in its own directory — PersistentDataset hashes only the data
-dict (the file paths), not the transforms, so sharing dataloaderV2's cache
-would silently return its resized volumes.
+PersistentDataset caches the preprocessed volumes, keyed on the data dicts (the
+file paths) only, so every preprocessing has its own cache folder (crop_cache_dir).
 """
 
 import os
@@ -27,12 +25,9 @@ import os
 import nibabel as nib
 import numpy as np
 import torch
-import torch.nn.functional as F
 from monai.data import DataLoader, PersistentDataset
 from monai.transforms import (
     Compose,
-    ConcatItemsd,
-    DeleteItemsd,
     EnsureTyped,
     RandAffined,
     RandFlipd,
@@ -40,27 +35,155 @@ from monai.transforms import (
     RandGaussianSmoothd,
     RandScaleIntensityd,
     RandShiftIntensityd,
-    ScaleIntensityd,
     ToTensord,
 )
 from monai.transforms.transform import Transform
-
-from dataloaderV2 import (
-    AugmentedDataset, build_dataset_dicts, resolve_cache_root,
-)
+from sklearn.model_selection import train_test_split
+from torch.utils.data import Dataset
 
 CROP_SIZE      = (256, 256, 64)    # output grid, voxels
 TARGET_SPACING = (1.0, 1.0, 2.5)   # output voxel size, mm
 
+# Every mask the data dicts hold (and the cache stores); the networks use
+# prostate and urethra.
 MASK_KEYS = ["prostate", "urethra", "rectum"]
+
+
+def find_file_with_extensions(folder, basename, exts=(".nii", ".nii.gz")):
+    for ext in exts:
+        path = os.path.join(folder, f"{basename}{ext}")
+        if os.path.exists(path):
+            return path
+    return None
+
+
+class AugmentedDataset(Dataset):
+    """
+    Wraps a PersistentDataset and applies randomised augmentation at
+    read time. Nothing augmented is ever written to disk.
+    """
+    def __init__(self, persistent_ds, augment_transform):
+        self.ds  = persistent_ds
+        self.aug = augment_transform
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, idx):
+        return self.aug(self.ds[idx])
+
+
+def build_dataset_dicts(
+        root_dir,
+        val_ratio=0.2,
+        seed=42,
+        dataset_type="basePart",
+        min_annotations=1,
+        annotator=None,
+):
+    root_dir = os.path.join(root_dir, dataset_type)
+    patients = sorted(os.listdir(root_dir))
+    patients = [p for p in patients if os.path.isdir(os.path.join(root_dir, p))]
+
+    if dataset_type == "basePart":
+        train_patients, val_patients = train_test_split(
+            patients, test_size=val_ratio, random_state=seed
+        )
+        dataset_splits = {"train": train_patients, "val": val_patients}
+    else:
+        dataset_splits = {"test": patients}
+
+    def collect_samples(patient_list):
+        data = []
+        for patient in patient_list:
+            mr_folder      = os.path.join(root_dir, patient, "MR_StorT2")
+            observer_folder = os.path.join(mr_folder, "observerData")
+
+            image_path = find_file_with_extensions(mr_folder, "image")
+            if image_path is None:
+                print(f"[Skip] No image for {patient}")
+                continue
+
+            files          = os.listdir(mr_folder)
+            prostate_masks = [f for f in files if f.lower().startswith("mask_prostate_")]
+            urethra_masks  = [f for f in files if f.lower().startswith("mask_urethra_")]
+
+            if annotator is not None:
+                prostate_masks = [f for f in prostate_masks if f.lower() in (
+                    f"mask_prostate_{annotator}.nii.gz",
+                    f"mask_prostate_{annotator}.nii")]
+                urethra_masks  = [f for f in urethra_masks if f.lower() in (
+                    f"mask_urethra_{annotator}.nii.gz",
+                    f"mask_urethra_{annotator}.nii")]
+
+            if len(prostate_masks) < min_annotations:
+                if annotator is None:   # only noisy when not filtering by annotator
+                    print(f"[Skip] {patient} prostate < {min_annotations}")
+                continue
+
+            if dataset_type == "extendedPart":
+                rectum_masks = []
+                if os.path.exists(observer_folder):
+                    rectum_masks = [
+                        f for f in os.listdir(observer_folder)
+                        if f.lower().startswith("mask_rectum_step2_obs")
+                    ]
+                    if len(rectum_masks) < min_annotations:
+                        print(f"[Skip] {patient} rectum < {min_annotations}")
+                        continue
+
+                data.append({
+                    "image":    image_path,
+                    "prostate": [os.path.join(mr_folder, f) for f in prostate_masks],
+                    "urethra":  [os.path.join(mr_folder, f) for f in urethra_masks],
+                    "rectum":   [os.path.join(observer_folder, f) for f in rectum_masks],
+                })
+
+            else:
+                rectum_path = find_file_with_extensions(mr_folder, "mask_Rectum")
+                if rectum_path is None:
+                    print(f"[Skip] No rectum mask for {patient}")
+                    continue
+
+                for prostate_mask in prostate_masks:
+                    name = (prostate_mask.lower()
+                            .replace("mask_prostate_", "")
+                            .replace(".nii.gz", "")
+                            .replace(".nii", ""))
+
+                    urethra_match = [f for f in urethra_masks if name in f.lower()]
+                    if not urethra_match:
+                        continue
+
+                    data.append({
+                        "image":    image_path,
+                        "prostate": os.path.join(mr_folder, prostate_mask),
+                        "urethra":  os.path.join(mr_folder, urethra_match[0]),
+                        "rectum":   rectum_path,
+                    })
+
+        return data
+
+    all_data = {k: collect_samples(v) for k, v in dataset_splits.items()}
+    for k, v in all_data.items():
+        print(f"[Info] {k} samples: {len(v)}")
+    return all_data
+
+
+DEFAULT_CACHE_ROOT = os.path.join(r"C:\Users\Gustav\PycharmProjects\PythonProject", "monai_cache")
+
+
+def resolve_cache_root(cache_root=None):
+    """Cache location: the argument, else $LUNDPROBE_CACHE, else the local default."""
+    return cache_root or os.environ.get("LUNDPROBE_CACHE") or DEFAULT_CACHE_ROOT
 
 
 class SelectOrganSoftLabel(Transform):
     """label = the organ's mask as it is: the fraction of each voxel inside the
-    annotator's contour (dataloaderV2.SelectOrganLabel thresholds it at 0.5)."""
+    annotator's contour."""
 
     def __init__(self, target_class):
-        assert target_class in ("prostate", "urethra", "rectum")
+        assert target_class in ("prostate", "urethra")
         self.target_class = target_class
 
     def __call__(self, data):
@@ -68,25 +191,6 @@ class SelectOrganSoftLabel(Transform):
         for key in MASK_KEYS:
             data.pop(key, None)
         return data
-
-
-def center_crop_or_pad(arr, size=CROP_SIZE):
-    """Centre-crop (or zero-pad) the last len(size) axes of arr to size.
-    Uses the same centring as ResizeWithPadOrCropd, so images and the
-    stacked test annotations line up voxel for voxel."""
-    lead = arr.ndim - len(size)
-    out  = arr
-    for ax, target in enumerate(size, start=lead):
-        n = out.shape[ax]
-        if n > target:
-            start = (n - target) // 2
-            out   = np.take(out, np.arange(start, start + target), axis=ax)
-        elif n < target:
-            before = (target - n) // 2
-            pad    = [(0, 0)] * out.ndim
-            pad[ax] = (before, target - n - before)
-            out    = np.pad(out, pad)
-    return out
 
 
 def area_weights(n_in, z_in, n_out, z_out):
@@ -241,14 +345,16 @@ def get_dataloaders(
         num_workers=0,
         dataset_type="basePart",
         min_annotations=1,
-        target_class="prostate",   # "prostate" | "urethra" | "rectum" | None
+        target_class="prostate",   # "prostate" | "urethra"
         annotator=None,            # if set, keep only this annotator's masks
         crop_size=CROP_SIZE,
         spacing=TARGET_SPACING,
-        cache_root=None,           # see dataloaderV2.resolve_cache_root
+        cache_root=None,           # see resolve_cache_root
 ):
-    assert target_class in ("prostate", "urethra", "rectum", None)
-
+    """basePart: (train_loader, val_loader), one item per (patient, annotator)
+    with "image" and "label" (the target_class mask). extendedPart: the test
+    loader, one item per patient with every annotator's mask of each organ,
+    stacked as (N_observers, 1, *crop_size)."""
     all_data = build_dataset_dicts(
         root_dir, dataset_type=dataset_type, min_annotations=min_annotations,
         annotator=annotator,
@@ -267,25 +373,15 @@ def get_dataloaders(
             EnsureTyped(keys=keys),
         ])
 
-        if target_class is None:
-            # The per-organ keys are dropped once merged into "label" so
-            # batches don't carry every mask twice.
-            label_setup      = [ConcatItemsd(keys=MASK_KEYS, name="label", dim=0),
-                                DeleteItemsd(keys=MASK_KEYS)]
-            val_label_setup  = [ConcatItemsd(keys=MASK_KEYS, name="label", dim=0),
-                                DeleteItemsd(keys=MASK_KEYS)]
-            aug_spatial_keys = keys
-        else:
-            label_setup      = [SelectOrganSoftLabel(target_class)]
-            val_label_setup  = [SelectOrganSoftLabel(target_class)]
-            aug_spatial_keys = ["image", target_class]
+        label_setup      = [SelectOrganSoftLabel(target_class)]
+        aug_spatial_keys = ["image", target_class]
 
         aug_transforms = Compose([
             RandFlipd(keys=aug_spatial_keys, prob=0.5, spatial_axis=0),
             # In-plane only (the third angle turns the axial plane; out-of-plane
-            # rotations would mix the 2.5 mm slices), as in DrDryg's set-up:
-            # rotation +-15 deg and scale +-10 %. Masks are resampled bilinearly
-            # so they stay fractions; the image keeps border padding.
+            # rotations would mix the 2.5 mm slices): rotation +-15 deg and
+            # scale +-10 %. Masks are resampled bilinearly so they stay
+            # fractions; the image keeps border padding.
             RandAffined(
                 keys=aug_spatial_keys,
                 mode=["bilinear"] * len(aug_spatial_keys),
@@ -306,7 +402,7 @@ def get_dataloaders(
         ])
 
         val_post_transforms = Compose(
-            val_label_setup + [ToTensord(keys=["image", "label"])]
+            label_setup + [ToTensord(keys=["image", "label"])]
         )
 
         train_persistent = PersistentDataset(
@@ -333,10 +429,8 @@ def get_dataloaders(
         )
         return train_loader, val_loader
 
-    # -----------------------------------------------------------------------
-    # extendedPart (test) — all masks kept as stacked annotations
-    # -----------------------------------------------------------------------
-    # Same geometry and intensity normalisation as train/val.
+    # extendedPart (test): every annotator's masks, same geometry and intensity
+    # normalisation as train/val.
     test_transforms = Compose([
         LoadCenterCropd(keys=["image"], size=crop_size, spacing=spacing),
         StackCroppedAnnotations(keys=MASK_KEYS, size=crop_size, spacing=spacing),
@@ -356,10 +450,9 @@ def get_dataloaders(
 def crop_cache_dir(cache_root=None, crop_size=CROP_SIZE, spacing=TARGET_SPACING):
     """Cache folder of this geometry and preprocessing. PersistentDataset keys
     its cache on the data dicts (file paths) only, not on the transforms, so
-    every preprocessing change needs its own folder:
+    every preprocessing needs its own folder:
       _frac    exact area resampling, masks kept as voxel fractions
-      _t2med   T2 / median body intensity, 0 outside the body
-    (the older "..._mm" / "..._mm_frac" caches hold min-max scaled images)."""
+      _t2med   T2 / median body intensity, 0 outside the body"""
     cache_dir = os.path.join(
         resolve_cache_root(cache_root),
         "crop_" + "x".join(map(str, crop_size))
@@ -374,9 +467,9 @@ def get_val_patient_loader(root_dir, organs=("prostate", "urethra"), crop_size=C
     """The validation split (basePart, same split as get_dataloaders) one
     PATIENT per item, with every annotator's mask of each organ:
     {"image": (1, 1, H, W, D), organ: (1, N_annotators, 1, H, W, D)}. The
-    target of DrDryg-style validation is their mean (the rater mean), scored
-    on the whole volume without augmentation. With `annotator`, only the
-    patients that annotator delineated and only their mask (ensemble members)."""
+    target of the validation is their mean (the rater mean), scored on the
+    whole volume without augmentation. With `annotator`, only the patients that
+    annotator delineated and only their mask."""
     val_entries = build_dataset_dicts(root_dir, dataset_type="basePart", annotator=annotator)["val"]
     patients = {}
     for e in val_entries:                    # one entry per (patient, annotator)

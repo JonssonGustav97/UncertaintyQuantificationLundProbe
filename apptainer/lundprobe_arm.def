@@ -1,0 +1,50 @@
+Bootstrap: docker
+# NVIDIA's PyTorch container: torch and torchvision built for both x86 and ARM
+# (aarch64, e.g. the GH200 GPU nodes on Arrhenius). Build this on the machine
+# it will run on: on Arrhenius in a job on the GPU partition
+# (jobs_template/build_container_arrhenius.sh).
+From: nvcr.io/nvidia/pytorch:25.01-py3
+
+%post
+    # The NGC image points pip at an extra NVIDIA package index that does not
+    # resolve on Arrhenius: every package then waits for 5 failed retries before
+    # falling back to PyPI. Use PyPI only.
+    unset PIP_INDEX_URL PIP_EXTRA_INDEX_URL
+    export PIP_CONFIG_FILE=/dev/null
+
+    # Keep NVIDIA's torch / torchvision: pip may not replace them. NumPy stays
+    # below 2: the image's compiled modules are built against NumPy 1 and an
+    # upgrade (pulled in by a package) breaks them ("compiled using NumPy 1.x
+    # cannot be run in NumPy 2").
+    pip list --format=freeze | grep -E "^(torch|torchvision)==" > /opt/torch-constraints.txt
+    echo "numpy<2" >> /opt/torch-constraints.txt
+    cat /opt/torch-constraints.txt
+
+    pip install --no-cache-dir -c /opt/torch-constraints.txt \
+        monai==1.5.2 \
+        batchgenerators==0.25.1 \
+        nibabel==5.3.3 \
+        pandas \
+        scikit-image \
+        scikit-learn \
+        imageio \
+        tifffile \
+        comet_ml \
+        tensorboard \
+        tqdm \
+        matplotlib \
+        psutil \
+        colorama \
+        openpyxl
+
+    # Fail the build here, not in a job, if something is missing.
+    python -c "import torch, torchvision, monai, nibabel, skimage, sklearn, comet_ml, matplotlib, scipy, pandas; print('torch', torch.__version__, '| torchvision', torchvision.__version__, '| monai', monai.__version__)"
+    # NumPy <-> torch interop, which every data loader uses.
+    python -c "import numpy, torch; t = torch.from_numpy(numpy.ones(3)); print('numpy', numpy.__version__, '| torch.from_numpy ok:', t.sum().item() == 3)"
+
+%environment
+    # Project root must be mounted at /workspace when running
+    export PYTHONPATH="/workspace:$PYTHONPATH"
+
+%runscript
+    exec python "$@"

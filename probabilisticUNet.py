@@ -1,3 +1,5 @@
+"""3D Probabilistic U-Net (Kohl et al., NeurIPS 2018) and the building blocks
+phiseg3D.py shares."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -196,12 +198,8 @@ def segm_probs(segm, num_classes):
 
 class AxisAlignedConvGaussian3D(nn.Module):
     """
-    Encodes image (+ optional one-hot segmentation for posterior) into a
-    diagonal Gaussian distribution in the latent space.
-
-    Fix vs previous version: posterior receives one-hot segmentation
-    (B, num_classes, D, H, W) instead of raw integer indices, so the encoder
-    sees meaningful per-class probability maps.
+    Encodes the image (and, for the posterior, the segmentation as class
+    probabilities) into a diagonal Gaussian distribution in the latent space.
     """
     def __init__(self, input_channels, num_filters, no_convs_per_block,
                  latent_dim, num_classes, posterior=False):
@@ -270,7 +268,7 @@ class Fcomb3D(nn.Module):
         self.last_layer.apply(init_weights_orthogonal)
 
     def forward(self, feature_map, z):
-        B, C, D, H, W = feature_map.shape
+        B, _, D, H, W = feature_map.shape
         z = z.view(B, self.latent_dim, 1, 1, 1).expand(-1, -1, D, H, W)
         x = torch.cat([feature_map, z], dim=1)
         return self.last_layer(self.layers(x))
@@ -284,17 +282,15 @@ class ProbabilisticUnet3D(nn.Module):
     """
     3D Probabilistic U-Net (Kohl et al. https://arxiv.org/abs/1806.05034).
 
-    Key fixes vs previous version:
       - GroupNorm throughout (stable at batch_size=1, unlike BatchNorm)
-      - Strided conv downsampling (learnable, vs AvgPool)
-      - Posterior receives one-hot segmentation (vs raw class indices)
-      - Orthogonal init on fcomb applied correctly (not overwritten by xavier)
-      - ELBO uses softmax cross-entropy summed over voxels, matching the paper
-          and the softmax/argmax used at inference, so beta is on the right
-          scale (an averaged loss would be ~4M x smaller, making beta ~0)
-      - L2 regularisation on prior/posterior/fcomb as in reference implementation
+      - Strided conv downsampling
+      - The posterior gets the segmentation as class probabilities
+      - Orthogonal init on fcomb
+      - ELBO with the softmax cross-entropy summed over voxels, as in the paper,
+        so beta is on the paper's scale
+      - L2 regularisation on prior/posterior/fcomb as in the reference implementation
     """
-    def __init__(self, input_channels=1, num_classes=4,
+    def __init__(self, input_channels=1, num_classes=2,
                  num_filters=None, latent_dim=6,
                  no_convs_fcomb=4, beta=10.0):
         super().__init__()
@@ -319,13 +315,6 @@ class ProbabilisticUnet3D(nn.Module):
         ).to(device)
 
         self.fcomb = Fcomb3D(num_filters, latent_dim, num_classes, no_convs_fcomb).to(device)
-
-    def load_state_dict(self, state_dict, strict=True, **kwargs):
-        # Older checkpoints also hold a downsampler after the deepest UNet level,
-        # whose output was never used. It no longer exists, so drop its weights.
-        unused = f"unet.downsamplers.{len(self.unet.down_blocks) - 1}."
-        state_dict = {k: v for k, v in state_dict.items() if not k.startswith(unused)}
-        return super().load_state_dict(state_dict, strict=strict, **kwargs)
 
     # --------------------------------------------------
     # Core forward pass
@@ -352,7 +341,6 @@ class ProbabilisticUnet3D(nn.Module):
         Usage: call forward(patch, training=False) once, then sample() N times.
         """
         z = self.prior_latent_space.rsample()
-        self.z_prior_sample = z
         return self.fcomb(self.unet_features, z)
 
     # --------------------------------------------------
@@ -381,9 +369,7 @@ class ProbabilisticUnet3D(nn.Module):
         loss = reconstruction_loss + beta * KL + 1e-5 * L2_reg
 
         Reconstruction: softmax cross-entropy summed over all voxels (averaged
-        over the batch), matching the paper. Unweighted — no class weights.
-        An averaged loss would be ~4 million times smaller than the paper
-        assumes, making beta effectively 0; summed, beta is on the right scale.
+        over the batch), as in the paper, without class weights.
         """
         z_posterior = self.posterior_latent_space.rsample()
 
@@ -394,7 +380,6 @@ class ProbabilisticUnet3D(nn.Module):
             z_posterior=z_posterior,
         )
 
-        # Class order matches convert_labels: 0=bg, 1=prostate, 2=rectum, 3=urethra.
         # The target may be soft (class probabilities), see segm_probs.
         self.reconstruction_loss = F.cross_entropy(
             self.reconstruction.float(), segm_probs(segm, self.num_classes), reduction="sum"

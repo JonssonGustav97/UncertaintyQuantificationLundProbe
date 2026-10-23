@@ -16,8 +16,8 @@ batch size, epochs, validation interval and patience. What is this repo's:
   - checkpoints / metrics as train_UNet.py, so predict_v2.py --methods flowssn
     and evaluate_all.py work on the result.
 
-Needs his repository (with Flow-SSN, i.e. from 2026-10-12 on): $LPU_SRC, or
-lundprobe-uncertainty/ next to this repository or inside its parent folder.
+Needs his repository: $LPU_SRC, or lundprobe-uncertainty/ next to this
+repository or inside its parent folder.
 
 Run from scripts/:  python train_FlowSSN.py --organ prostate
                     python train_FlowSSN.py --organ urethra
@@ -36,7 +36,6 @@ from tqdm import tqdm
 from comet_ml import Experiment
 
 import dataloader_crop
-from organ_labels import ALL_ORGANS, loader_target
 from train_common import make_optimizer, is_val_epoch, validate_patients
 from train_UNet import append_metrics_row
 
@@ -82,10 +81,9 @@ if __name__ == "__main__":
     parser.add_argument("--run_id", type=str, default=None)
     parser.add_argument("--metrics_dir", type=str, default=None)
     parser.add_argument("--epochs", type=int, default=500,
-                        help="Maximum epochs, replacing the config's 60 (also the length of the cosine "
-                             "lr schedule). An epoch here is 368 steps against his 736, and with 60 the "
-                             "validation was still improving at the end. Early stopping (the config's "
-                             "patience, in validations) still applies. The run name gets _ep<N>.")
+                        help="Maximum epochs, replacing the config's (also the length of the cosine "
+                             "lr schedule). Early stopping (the config's patience, in validations) "
+                             "still applies. The run name gets _ep<N>.")
     parser.add_argument("--gpu_mem_fraction", type=float, default=0.9,
                         help="Cap on PyTorch's share of the GPU memory (see train_UNet.py).")
     args = parser.parse_args()
@@ -142,7 +140,7 @@ if __name__ == "__main__":
     # against the mean of its annotators (as train_UNet.py).
     train_loader, _ = dataloader_crop.get_dataloaders(
         root_dir=args.root_dir, batch_size=tcfg["batch_size"], num_workers=args.num_workers,
-        dataset_type="basePart", min_annotations=1, target_class=loader_target(args.organ))
+        dataset_type="basePart", min_annotations=1, target_class=args.organ)
     val_loader = dataloader_crop.get_val_patient_loader(args.root_dir, num_workers=args.num_workers)
     print(f"Validation: {len(val_loader.dataset)} patients, every {tcfg['val_every']} epochs")
 
@@ -169,7 +167,7 @@ if __name__ == "__main__":
         return torch.cat([1 - p, p], dim=1)
 
     fieldnames = ["run_id", "experiment", "epoch", "train_loss", "val_loss", "val_bce", "val_mse",
-                  "dice_prostate", "dice_rectum", "dice_urethra", "is_best"]
+                  "dice", "is_best"]
 
     def save(path, epoch, **extra):
         torch.save({"epoch": epoch, "model_state_dict": model.state_dict(), "organ": args.organ,
@@ -210,23 +208,21 @@ if __name__ == "__main__":
             with torch.no_grad():
                 val = validate_patients(predict_softmax, tqdm(val_loader, desc=f"Epoch {epoch} [Val]"),
                                         args.organ, device)
-            dice = {o: val.get(f"dice_{o}", float("nan")) for o in ALL_ORGANS}
             val_loss = val["bce"]                                   # his select_on = "bce"
             experiment.log_metrics({"train_loss": train_loss, "val_bce": val["bce"], "val_mse": val["mse"],
-                                    "val_loss": val_loss, "learning_rate": lr_now,
-                                    **{f"dice_{o}": d for o, d in dice.items() if d == d}}, step=epoch)
+                                    "val_loss": val_loss, "learning_rate": lr_now, "dice": val["dice"]},
+                                   step=epoch)
             row = {"run_id": args.run_id or exp_name, "experiment": exp_name, "epoch": epoch,
                    "train_loss": train_loss, "val_loss": val_loss, "val_bce": val["bce"],
-                   "val_mse": val["mse"], "dice_prostate": dice["prostate"],
-                   "dice_rectum": dice["rectum"], "dice_urethra": dice["urethra"], "is_best": False}
+                   "val_mse": val["mse"], "dice": val["dice"], "is_best": False}
             print(f"Epoch {epoch} | Train {train_loss:.5f} | val BCE {val['bce']:.6f} | "
-                  f"MSE {val['mse']:.6f} | Dice {dice[args.organ]:.4f} | lr {lr_now:.2e}")
+                  f"MSE {val['mse']:.6f} | Dice {val['dice']:.4f} | lr {lr_now:.2e}")
 
             save(os.path.join(checkpoint_dir, "last_model.pth"), epoch, val_bce=val["bce"])
             if val_loss < best_val:
                 best_val, no_improve, row["is_best"] = val_loss, 0, True
                 save(os.path.join(checkpoint_dir, "best_model.pth"), epoch, val_bce=val["bce"],
-                     val_mse=val["mse"], **{f"dice_{o}": d for o, d in dice.items()})
+                     val_mse=val["mse"], dice=val["dice"])
                 with open(best_metrics_path, "w") as f:
                     json.dump(row, f, indent=2)
                 print(f"  New best model saved (val BCE {best_val:.6f}).")

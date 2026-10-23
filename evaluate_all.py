@@ -1,9 +1,17 @@
+"""Evaluate every method's test-set predictions against the annotators.
+
+Per case and organ: segmentation metrics (Dice, HD95, surface Dice), calibration
+(ECE, ACE), Soft Dice, the variance-map metrics (CoS, J_w, bias) and, for the
+sample-based methods, GED, HM-IoU and MMD. Writes per-method CSVs, a summary
+spreadsheet, the reliability grid, the annotator-equivalence curves, the slice and
+sample strips and the Dice-weight sweep.
+
+Run from scripts/:  python evaluate_all.py [--set test|dev|all]
+"""
 import argparse
 import csv
+import json
 import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 import pandas as pd
@@ -15,10 +23,17 @@ from tqdm import tqdm
 
 import dataloader_crop
 from method_io import (
+    ALEATORIC_ONLY,
+    DEV_PATIENTS,
+    EVAL_SETS,
     METHODS,
     ORGANS,
+    eval_dir,
+    sweep_eval_name,
+    annotator_variance,
     case_patient_id,
     load_method_case,
+    predicted_variance,
     root_dir,
 )
 from plot_utils import (
@@ -37,14 +52,19 @@ from plot_slice_strips import annotator_names, plot_patient
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--out_root", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                      "results_arrhenius", "eval_all_methods"),
-                    help="Output folder. Default: every method together (method_io.DEFAULT_PRED_DIRS), "
-                         "so the combined figures hold them all.")
+parser.add_argument("--set", default="test", choices=list(EVAL_SETS),
+                    help="Patient set: 'test' = the 30 final test patients (default), 'dev' = the five "
+                         "development patients (method_io.DEV_PATIENTS), 'all' = all 35. Only cases "
+                         "with predictions are evaluated. Ignored with --patients.")
+parser.add_argument("--out_root", default=None,
+                    help="Output folder. Default: results_arrhenius/<folder of --set> (method_io."
+                         "EVAL_SETS), every method together (method_io.DEFAULT_PRED_DIRS), so the "
+                         "combined figures hold them all.")
 parser.add_argument("--max_cases", type=int, default=None,
                     help="Only evaluate the first N test cases (for a quick check).")
 parser.add_argument("--patients", nargs="+", default=None,
-                    help="Only these patient ids (folder names, e.g. newAcq_250d6075dd465a1a).")
+                    help="Only these patient ids (folder names, e.g. newAcq_250d6075dd465a1a); "
+                         "overrides --set.")
 parser.add_argument("--methods", nargs="+", default=None, choices=list(METHODS),
                     help="Only these methods (default: all in method_io.METHODS).")
 parser.add_argument("--curve_reps", type=int, default=10,
@@ -52,10 +72,14 @@ parser.add_argument("--curve_reps", type=int, default=10,
                          "annotator-equivalence curves (0 = skip them).")
 parser.add_argument("--sweep_root", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                         "results_arrhenius", "unet_dice"),
-                    help="Folder with dice<w>/eval/ of each Dice loss weight w. After the "
-                         "evaluation, the metrics of every weight evaluated so far are "
-                         "plotted against w (dice_weight_sweep.png there). '' = skip.")
+                    help="Folder with dice<w>/<eval>/ of each Dice loss weight w (<eval>: "
+                         "method_io.sweep_eval_name of --set). After the evaluation, the metrics "
+                         "of every weight evaluated so far are plotted against w "
+                         "(dice_weight_sweep.png: there for --set dev, else in the set's "
+                         "results folder). '' = skip.")
 cli = parser.parse_args()
+if cli.out_root is None:
+    cli.out_root = eval_dir(cli.set)
 if cli.methods:
     METHODS = {m: METHODS[m] for m in cli.methods}
 
@@ -67,20 +91,15 @@ out_root    = cli.out_root
 # The crop test set carries no image metadata; its voxel size is fixed.
 CROP_SPACING = np.array(dataloader_crop.TARGET_SPACING, dtype=np.float32)
 
-SURFACE_DICE_THRESHOLDS = {"prostate": 1.0, "urethra": 3.0, "rectum": 3.0}   # tolerance in mm
+SURFACE_DICE_THRESHOLDS = {"prostate": 1.0, "urethra": 3.0}   # tolerance in mm
 
-# Every method is also evaluated with the std map taken as the Bernoulli std
-# of the mean probability, sqrt(P * (1 - P)), instead of the spread across
-# samples. Every other metric is identical to the base method, so a variant
-# copies those from its base and only recomputes the std-map metrics.
-#
-# MCD's spread across samples comes from dropout on the weights: epistemic
-# uncertainty, which the observers' t(1 - t) has no counterpart of. Its variant
-# keeps only the aleatoric part, by the law of total variance
-#   P(1 - P) = mean_s p_s(1 - p_s) + Var_s(p_s),
-# i.e. std = sqrt(mean_s p_s(1 - p_s)) = sqrt(P(1 - P) - Var_s(p_s)). The other
-# methods' sample spread models the annotators (aleatoric), so they keep P(1 - P).
-ALEATORIC_ONLY = {"mcd"}
+# Every method is also evaluated with the article's variance map (the "_bernoulli"
+# variants, which the tables report; method_io.predicted_variance): p(1-p) for the
+# baseline, N/(N-1) P(1-P) of the sample mean P for the sample methods, and for MCD
+# only the aleatoric part mean_s p_s(1-p_s). MCD's spread across samples comes from
+# dropout on the weights, i.e. epistemic uncertainty, which the annotators' variance
+# has no counterpart of. Every other metric is identical to the base method, so a
+# variant copies those from its base and only recomputes the std-map metrics.
 BERNOULLI_VARIANTS = {m: f"{m}_bernoulli" for m in METHODS}
 STD_MAP_KEYS = ("NCC_std", "cosNCC_std", "MAEgt_std", "bias", "upred", "uobs", "wjac_std")
 
@@ -88,8 +107,8 @@ STD_MAP_KEYS = ("NCC_std", "cosNCC_std", "MAEgt_std", "bias", "upred", "uobs", "
 # are only computed for the methods whose samples are draws of segmentations
 # (Baseline, MCD and TTA are not meant to be used as samples), and on the first
 # N_SET_SAMPLES samples, as many as there are annotators. Every other metric uses
-# all the samples (ProbUNet / PHiSeg / Flow-SSN: 50, see run_pipeline.sh).
-SET_METRIC_METHODS = {"condunet", "probunet", "phiseg", "flowssn", "ensemble", "diffusion"}
+# all the samples (50, see run_pipeline.sh).
+SET_METRIC_METHODS = {"condunet", "probunet", "phiseg", "flowssn"}
 N_SET_SAMPLES = 9
 
 # Each base method directly followed by its variant, so a case's samples can be
@@ -108,6 +127,7 @@ for _base, _variant in BERNOULLI_VARIANTS.items():
 # ---------------------------------------------------------------
 # Metrics
 # ---------------------------------------------------------------
+
 
 def dice_3d(pred, target, eps=1e-6):
     intersection = (pred * target).sum(dim=(1, 2, 3, 4))
@@ -131,10 +151,6 @@ def compute_surface_dice(pred, gt, thr, spacing):
     )
     metric(pred, gt, spacing=tuple(float(s) for s in spacing))
     return metric.aggregate().item()
-
-
-def dice_np(a, b, eps=1e-6):
-    return (2 * np.sum(a * b) + eps) / (np.sum(a) + np.sum(b) + eps)
 
 
 def soft_dice(pred_mean, gt_mean):
@@ -263,12 +279,6 @@ def std_map_metrics(pred_std, gt_std, pred_mean, gt_mean,
     The exceptions are cos, bias and wjac, which run over the whole volume and
     so are unaffected by either mask; see below.
 
-    With N binary observers, gt_mean in (lo, hi) means at least one but not all
-    of them included the voxel, so the GT side of the mask is the same set as
-    "the observers disagreed". The model side is what this definition changes:
-    it now covers every voxel the model is unsure about, whether that shows up
-    as spread across samples or as a soft mean probability.
-
     Returns a dict with:
       ncc     Pearson correlation of the two std maps over the union mask.
               Scale-invariant, so it scores *where* the uncertainty sits, not
@@ -281,8 +291,6 @@ def std_map_metrics(pred_std, gt_std, pred_mean, gt_mean,
               add nothing, and uncertainty the model puts where the annotators
               agreed only adds to the denominator. Bounded [0, 1]: 1 =
               proportional maps, 0 = disjoint. Scale-invariant: placement only.
-              (Until 2026-10-19 on the std maps over DrDryg's region B, the
-              annotator-disagreement voxels dilated by one.)
       mae_gt  sum |pred_std - gt_std| over the union, divided by the number of
               GT-uncertain voxels. The denominator does not depend on the model,
               so uncertainty invented where the observers agreed is penalised
@@ -295,7 +303,7 @@ def std_map_metrics(pred_std, gt_std, pred_mean, gt_mean,
               of uncertainty? 1.0 is correct, below 1 too little, above 1 too
               much. On the variance rather than the std: a tiny probability p
               adds ~p here but ~sqrt(p) to a std sum, so a diffuse probability
-              floor no longer dominates. gt_std is 0 wherever the observers
+              floor does not dominate. gt_std is 0 wherever the observers
               agreed, so this needs no mask and does not depend on lo/hi.
               It scores amount only, not placement: read it next to wjac/cos.
               upred / uobs are the two totals, for a pooled bias over patients
@@ -330,17 +338,10 @@ def std_map_metrics(pred_std, gt_std, pred_mean, gt_mean,
     upred  = float((pred.double() ** 2).sum())        # sum of variances, whole volume
     uobs   = float((gt.double() ** 2).sum())
     bias   = upred / uobs if uobs > 0 else float("nan")
-    # wjac over the whole volume, no mask, on the VARIANCE maps (std^2, i.e.
-    # p(1-p) and t(1-t) for Bernoulli maps), as DrDryg's wJaccard: a faint
-    # probability p adds ~p there instead of ~sqrt(p), so a diffuse
-    # low-probability floor does not dominate. Voxels where both are 0 add nothing.
     pvar, gvar = pred.double() ** 2, gt.double() ** 2
     sum_max = torch.maximum(pvar, gvar).sum()
     wjac    = ((torch.minimum(pvar, gvar).sum() / sum_max).item()
                if float(sum_max) > 0 else float("nan"))
-    # cos over the whole volume, no mask, on the same VARIANCE maps as wjac.
-    # Voxels where both are 0 add nothing; uncertainty the model puts where the
-    # annotators agreed only adds to the denominator.
     denom  = torch.sqrt((pvar ** 2).sum() * (gvar ** 2).sum())
     cos    = (torch.sum(pvar * gvar) / denom).item() if float(denom) > 0 else float("nan")
     pred   = pred[mask]
@@ -416,10 +417,9 @@ def entropy_map(prob_map, eps=1e-8):
 # methods. Independent panels give it the same handicap as a method - scored
 # against one noisy N-observer panel, not the truth - where a k-subset of the full
 # panel would partly score against itself. At k = N this is DrDryg's panel-vs-panel
-# ceiling. k runs from 1 to N, the annotators there are. A method's "equivalent k"
-# is where its value crosses the curve: how many
-# annotators' worth of agreement (or of uncertainty, for the std-map metrics) it
-# reproduces.
+# ceiling. k runs from 1 to N. A method's "equivalent k" is where its value crosses
+# the curve: how many annotators' worth of agreement (or of uncertainty, for the
+# variance-map metrics) it reproduces.
 
 CURVE_METRICS = [   # (csv key, display name, better), in panel order
     ("soft_dice",   "Soft Dice",    "higher"),
@@ -433,16 +433,13 @@ curve_rng    = np.random.default_rng(0)
 def panel_scores(p_masks, ref_masks):
     """A k-observer panel (k, H, W, D) scored against an N-observer reference
     panel (N, H, W, D), observer masks as voxel fractions, the way the methods
-    are scored: the panel's mean map p and Bernoulli std sqrt(p(1-p)) against the
-    reference mean (calibration, soft Dice, std-map metrics)."""
+    are scored. Both panels' variance is n/(n-1) t(1-t), as the annotators'."""
     p_mean, ref_mean = p_masks.mean(0), ref_masks.mean(0)
-    p_std   = torch.sqrt((p_mean * (1 - p_mean)).clamp(min=0))
-    ref_std = torch.sqrt((ref_mean * (1 - ref_mean)).clamp(min=0))
+    p_std   = torch.sqrt(annotator_variance(p_masks))
+    ref_std = torch.sqrt(annotator_variance(ref_masks))
     sm = std_map_metrics(p_std, ref_std, p_mean, ref_mean)
-    ece, ace = calibration_scores(p_mean, ref_mean)
-    return {"NCC_std": sm["ncc"], "cosNCC_std": sm["cos"], "MAEgt_std": sm["mae_gt"],
-            "wjac_std": sm["wjac"], "upred": sm["upred"], "uobs": sm["uobs"],
-            "ece": ece, "ace": ace, "soft_dice": soft_dice(p_mean, ref_mean)}
+    return {"cosNCC_std": sm["cos"], "wjac_std": sm["wjac"],
+            "soft_dice": soft_dice(p_mean, ref_mean)}
 
 
 @torch.no_grad()
@@ -469,14 +466,7 @@ def annotator_case_curve(obs, reps, rng):
 
 
 def _patient_aggregate(per_case, key, w):
-    """Aggregate per-case values with patient weights w (draws, n_cases) as the
-    summary does: nan-aware mean, or pooled upred / uobs for bias_pooled."""
-    if key == "bias_pooled":
-        up = np.array([c["upred"] for c in per_case])
-        uo = np.array([c["uobs"] for c in per_case])
-        ok = ~(np.isnan(up) | np.isnan(uo))
-        with np.errstate(invalid="ignore", divide="ignore"):
-            return (w[:, ok] @ up[ok]) / (w[:, ok] @ uo[ok])
+    """Nan-aware mean of per-case values with patient weights w (draws, n_cases)."""
     v   = np.array([c.get(key, np.nan) for c in per_case], dtype=float)
     ok  = ~np.isnan(v)
     tot = w[:, ok].sum(axis=1)
@@ -525,9 +515,8 @@ test_loader = dataloader_crop.get_dataloaders(
     dataset_type="extendedPart",
 )
 
-# Ordered patient ids — the loader (shuffle=False) yields samples in the same
-# order as its underlying data list, so global sample index -> patient_id.
-# Diffusion samples are matched to GT by this id.
+# The loader (shuffle=False) yields samples in the order of its data list, so
+# global sample index -> patient_id.
 patient_ids = [case_patient_id(s) for s in test_loader.dataset.data]
 
 # Per-method accumulators
@@ -543,11 +532,16 @@ n_eval_cases = len(test_loader) if cli.max_cases is None else min(cli.max_cases,
 eval_indices = [i for i in range(n_eval_cases)
                 if not cli.patients or patient_ids[i] in cli.patients]
 if not cli.patients:
-    # Without --patients: the cases at least one method has predictions for, so
-    # the annotator curves and case counts cover the same patients as the methods.
+    # Without --patients: the patients of --set that at least one method has
+    # predictions for, so the annotator curves and case counts cover the same
+    # patients as the methods.
+    if cli.set == "test":
+        eval_indices = [i for i in eval_indices if patient_ids[i] not in DEV_PATIENTS]
+    elif cli.set == "dev":
+        eval_indices = [i for i in eval_indices if patient_ids[i] in DEV_PATIENTS]
     eval_indices = [i for i in eval_indices
                     if any(os.path.exists(os.path.join(cfg["pred_dir"], f"case_{i}_b0.npz"))
-                           for cfg in METHODS.values() if "pred_dir" in cfg)]
+                           for cfg in METHODS.values())]
 print(f"Test cases evaluated: {len(eval_indices)}")
 eval_loader = torch.utils.data.DataLoader(
     torch.utils.data.Subset(test_loader.dataset, eval_indices),
@@ -558,13 +552,8 @@ for case_idx, batch_data in zip(eval_indices, tqdm(eval_loader, desc="Evaluating
     B      = images.shape[0]
     spacing = CROP_SPACING
 
-    gt_raw = {
-        "prostate": batch_data["prostate"],
-        "urethra":  batch_data["urethra"],
-        "rectum":   batch_data["rectum"],
-    }
-    # The prostate is the whole prostate (urethra included), as the per-organ
-    # networks are trained. Observer masks are voxel fractions (dataloader_crop):
+    gt_raw = {o: batch_data[o] for o in ORGANS}
+    # The prostate is the whole prostate (urethra included). Observer masks are voxel fractions (dataloader_crop):
     # the observer target t is their mean, a voxel belongs to an observer's
     # segmentation when at least half of it does.
     gt_mean = {o: gt_raw[o].mean(dim=1) for o in ORGANS}
@@ -583,14 +572,12 @@ for case_idx, batch_data in zip(eval_indices, tqdm(eval_loader, desc="Evaluating
 
         gt_mean_np = {}
         gt_std_np  = {}
-        # Observer std map = sqrt(t (1 - t)) of the observer mean t, the same
-        # Bernoulli form as the methods' std and DrDryg's t(1 - t). For binary
-        # observers it equals their population std; with fractional masks it
-        # also counts partial-volume voxels.
+        # Observer std map = sqrt(n/(n-1) t (1 - t)) of the observer mean t
+        # (method_io.annotator_variance): for binary observers their unbiased
+        # sample std; with fractional masks it also counts partial-volume voxels.
         for organ in ORGANS:
             gt_mean_np[organ] = gt_mean[organ][b, 0].numpy()
-            t = gt_mean_np[organ]
-            gt_std_np[organ] = np.sqrt(np.clip(t * (1 - t), 0, None))
+            gt_std_np[organ] = np.sqrt(annotator_variance(gt_raw[organ][b, :, 0].numpy()))
 
             if cli.curve_reps > 0:
                 curve = annotator_case_curve(gt_raw[organ][b, :, 0], cli.curve_reps, curve_rng)
@@ -625,20 +612,15 @@ for case_idx, batch_data in zip(eval_indices, tqdm(eval_loader, desc="Evaluating
             organ_mean_std      = {}
 
             for organ in ORGANS:
-                if organ not in case_samples:                 # method without this organ's network
+                if organ not in case_samples:
                     continue
                 samples_np = case_samples[organ]              # (N, H, W, D)
                 samples_t  = torch.from_numpy(samples_np)     # (N, H, W, D)
                 pred_mean_b = samples_t.mean(dim=0).unsqueeze(0).unsqueeze(0).float()  # (1,1,H,W,D)
-                if cfg.get("std_mode") == "bernoulli":
-                    p = pred_mean_b[0, 0]
-                    pred_std_b = torch.sqrt((p * (1 - p)).clamp(min=0)).numpy()  # (H, W, D)
-                elif cfg.get("std_mode") == "aleatoric":
-                    # mean_s p_s(1 - p_s) = P(1 - P) - Var_s(p_s): between-sample variance removed
-                    s = samples_t.float()
-                    pred_std_b = torch.sqrt((s * (1 - s)).mean(dim=0).clamp(min=0)).numpy()
+                if cfg.get("std_mode") in ("bernoulli", "aleatoric"):
+                    pred_std_b = torch.sqrt(predicted_variance(base_name, samples_t.float())).numpy()
                 else:
-                    pred_std_b = samples_t.std(dim=0, unbiased=False).numpy()  # (H, W, D)
+                    pred_std_b = samples_t.std(dim=0, unbiased=True).numpy()  # (H, W, D)
                 pred_bin_b  = (pred_mean_b >= threshold).float()
 
                 gt_mean_b = gt_mean[organ][b:b+1]             # (1,1,H,W,D)
@@ -721,12 +703,13 @@ for case_idx, batch_data in zip(eval_indices, tqdm(eval_loader, desc="Evaluating
             method_results[method_name].append(row)
 
         if case_method_mean_std:
-            # Slice strips (variance and mean probability on 5 slices, every
-            # method) and sample strips (the sample-based methods' first 9 samples).
+            # Slice strips (mean probability and std of every method) and sample
+            # strips (the sample-based methods' first N_SET_SAMPLES samples).
             plot_patient(
                 img_np, {o: gt_raw[o][b, :, 0].numpy() for o in ORGANS},
                 {m: {o: d["mean_np"] for o, d in v.items()} for m, v in case_method_mean_std.items()},
-                case_shown_samples, case_name, patient_id, out_root,
+                {m: {o: d["std_np"] ** 2 for o, d in v.items()} for m, v in case_bernoulli_mean_std.items()},
+                case_shown_samples, case_name, out_root,
                 annotators={o: annotator_names(test_loader.dataset.data[case_idx][o], o) for o in ORGANS},
             )
             plot_mean_std_grid_all_methods(
@@ -775,14 +758,20 @@ for method_name, cfg in EVAL_METHODS.items():
             print(f"  Dice {organ:10s}: {np.mean(vals):.4f} ± {np.std(vals):.4f}")
     print(f"  Saved to {csv_path}")
 
+method_ace = {m: {o: float(np.nanmean([float(r[f"ace_{o}"]) for r in method_results[m]
+                                        if f"ace_{o}" in r] or [np.nan]))
+                  for o in ORGANS}
+              for m in method_reliability_stats}
+# The binned curves and ACE, so the grid can be redrawn without re-reading the
+# predictions (plot_utils.replot_reliability_grid).
+with open(os.path.join(out_root, "reliability_bins.json"), "w") as f:
+    json.dump({"stats": {m: {o: [list(map(float, a)) for a in v] for o, v in d.items()}
+                         for m, d in method_reliability_stats.items()},
+               "ace": method_ace}, f)
 plot_global_reliability_grid(
     method_reliability_stats,
     os.path.join(out_root, "global_reliability_grid.png"),
-    # ACE per organ, mean over the patients (as in the tables)
-    method_ace={m: {o: float(np.nanmean([float(r[f"ace_{o}"]) for r in method_results[m]
-                                          if f"ace_{o}" in r] or [np.nan]))
-                    for o in ORGANS}
-                for m in method_reliability_stats},
+    method_ace=method_ace,
 )
 
 # ---------------------------------------------------------------
@@ -852,7 +841,7 @@ notes = pd.DataFrame({"Note": [
     "Prostate = the whole prostate (urethra included). Observer masks are voxel fractions "
     "(exact area resampling to 1 x 1 x 2.5 mm); t = their mean, and an observer's "
     "segmentation for Dice / GED / HM is the voxels at least half inside the contour. "
-    "Observer std map = sqrt(t(1-t)).",
+    "Observer variance map = n/(n-1) t(1-t), n = number of observers.",
     "Values are aggregated over cases: mean, except the uncertainty bias, given pooled "
     "(sum of predicted variance over all patients / sum of observer variance, as in "
     "DrDryg/lundprobe-uncertainty) and as the mean over patients.",
@@ -861,18 +850,16 @@ notes = pd.DataFrame({"Note": [
     "is better). GED, HM and MMD only for the sample-based methods ("
     + ", ".join(SLOT_TITLES.get(m, m) for m in METHODS if m in SET_METRIC_METHODS)
     + "); every other metric uses all of a method's samples.",
-    "Uncertainty bias = sum p(1-p) / sum t(1-t) over the whole volume (for the sample-std "
-    "rows: the between-sample variance in place of p(1-p)); 1 = the right amount. It replaces "
-    "the earlier std ratio, which summed std maps and was dominated by tiny probabilities.",
+    "Uncertainty bias = sum of the predicted variance / sum of the observer variance over the "
+    "whole volume (for the sample-std rows: the between-sample variance); 1 = the right amount.",
     "Soft Dice = 2 sum min(p, t) / (sum p + sum t), with t the observers' mean (fraction of "
     "observers per voxel).",
-    "'Std map from = Sample std': std over each method's samples. 'Bernoulli std': "
-    "sqrt(P(1-P)) of the mean map P, the same formula as the observer std map. "
-    "Only the std-map metrics depend on this; all other metrics have one value per method.",
-    "Exception, MCD: its 'Bernoulli std' row is the aleatoric part only, "
-    "sqrt(mean_s p_s(1-p_s)) = sqrt(P(1-P) - Var_s(p_s)): the between-sample (dropout, "
-    "epistemic) variance is removed, as the observers' t(1-t) has no epistemic part. "
-    "The other methods' sample spread models the annotators, so they keep P(1-P).",
+    "'Std map from = Sample std': unbiased std over each method's samples. 'Bernoulli std' "
+    "(the values in the article): the variance map p(1-p) for the baseline, N/(N-1) P(1-P) of "
+    "the mean P of the N samples for TTA, the conditioned ensemble, ProbUNet, PHiSeg and "
+    "Flow-SSN, and for MCD the aleatoric part mean_s p_s(1-p_s) = P(1-P) - Var_s(p_s) (the "
+    "between-sample, epistemic, dropout variance removed). Only the std-map metrics depend on "
+    "this; all other metrics have one value per method.",
     "Per-case values: <method>/eval_results.csv (sample std) and "
     "<method>_bernoulli/eval_results.csv (Bernoulli std).",
 ]})
@@ -898,9 +885,8 @@ print(f"\nSummary spreadsheet: {xlsx_path}")
 # ---------------------------------------------------------------
 # Annotator-equivalence curves: per organ, the rater-bootstrap curve over the
 # panel size k with a horizontal line per method at its value. The methods'
-# values are aggregated as in the summary (mean over cases, bias pooled), from the
-# Bernoulli std map sqrt(P(1-P)) (the _bernoulli variants), the same form as the
-# panel's std map; for MCD its aleatoric part (see ALEATORIC_ONLY).
+# values are the mean over cases of the article's variance maps (the _bernoulli
+# variants).
 # ---------------------------------------------------------------
 if cli.curve_reps > 0:
     curve_rows, eq_rows = [], []
@@ -911,17 +897,10 @@ if cli.curve_reps > 0:
         curves = aggregate_curves(annotator_curves_cases[organ])
         method_values = {}
         for m in base_methods:
-            src  = BERNOULLI_VARIANTS[m]   # std map sqrt(P(1-P)), as the panel's
             vals = {}
             for key, _, _ in CURVE_METRICS:
-                if key == "bias_pooled":
-                    up = _case_values(src, f"upred_{organ}")
-                    uo = _case_values(src, f"uobs_{organ}")
-                    ok = ~(np.isnan(up) | np.isnan(uo))
-                    vals[key] = up[ok].sum() / uo[ok].sum() if ok.any() and uo[ok].sum() > 0 else np.nan
-                else:
-                    v = _case_values(src, f"{key}_{organ}")
-                    vals[key] = np.nanmean(v) if v.size and not np.all(np.isnan(v)) else np.nan
+                v = _case_values(BERNOULLI_VARIANTS[m], f"{key}_{organ}")
+                vals[key] = np.nanmean(v) if v.size and not np.all(np.isnan(v)) else np.nan
             method_values[m] = vals
         plot_curves[organ], plot_values[organ] = curves, method_values
         plot_n_obs += n_observers[organ]
@@ -947,13 +926,14 @@ if cli.curve_reps > 0:
         print(f"Curves: {out_root}/annotator_curves.pdf")
 
 # ---------------------------------------------------------------
-# ACE, cosine similarity, uncertainty ratio and weighted Jaccard against the
-# Dice loss weight, from every dice<w>/eval/ under --sweep_root evaluated so
-# far (this run included when its --out_root is one of them).
+# Metrics against the Dice loss weight, from every per-weight evaluation of this
+# patient set under --sweep_root (dice<w>/<sweep_eval_name>/).
 # ---------------------------------------------------------------
 if cli.sweep_root and os.path.isdir(cli.sweep_root):
-    sweep = dice_weight_sweep_values(cli.sweep_root, list(METHODS), ORGANS)
+    sweep = dice_weight_sweep_values(cli.sweep_root, list(METHODS), ORGANS,
+                                     eval_name=sweep_eval_name(cli.set))
     if sweep:
-        sweep_path = os.path.join(cli.sweep_root, "dice_weight_sweep.png")
+        sweep_path = os.path.join(cli.sweep_root if cli.set == "dev" else eval_dir(cli.set),
+                                  "dice_weight_sweep.png")
         plot_dice_weight_sweep(sweep, sweep_path, ORGANS)
         print(f"\nDice-weight sweep plot: {sweep_path}")

@@ -1,9 +1,13 @@
+"""3D PHiSeg (Baumgartner et al., MICCAI 2019) in the layout of
+baumgach/PHiSeg-code: a hierarchy of latent levels on the coarsest resolution
+levels, a learned upsampling of z between them, and residual outputs summed
+coarse-to-fine with deep supervision."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal, kl
 
-from probabilisticUNet import ConvBlock3D, segm_probs, soft_clamp
+from probabilisticUNet import ConvBlock3D, segm_probs
 
 
 # -----------------------
@@ -16,140 +20,8 @@ def upsample_to(x, ref, mode="trilinear"):
     return F.interpolate(x, size=ref.shape[2:], mode=mode, align_corners=False)
 
 
-class GaussianHead(nn.Module):
-    """
-    ConvBlock -> 1x1x1 conv giving a diagonal Gaussian over a spatial latent
-    map (B, zdim, D, H, W). The output conv starts at zero, so prior and
-    posterior both begin at ~N(0, 1) and the KL starts at 0.
-    """
-    def __init__(self, in_ch, mid_ch, zdim, no_convs=2):
-        super().__init__()
-        self.zdim = zdim
-        self.block = ConvBlock3D(in_ch, mid_ch, no_convs=no_convs)
-        self.out = nn.Conv3d(mid_ch, 2 * zdim, kernel_size=1)
-        nn.init.zeros_(self.out.weight)
-        nn.init.zeros_(self.out.bias)
-
-    def forward(self, x):
-        # float32 from here on: the distribution and KL are too sensitive for bf16
-        h = self.out(self.block(x)).float()
-        mu = h[:, :self.zdim]
-        log_sigma = soft_clamp(h[:, self.zdim:], -4.0, 2.0)
-        return Normal(loc=mu, scale=torch.exp(log_sigma))
-
-
-
-
-class HierarchicalLatentNet(nn.Module):
-    """
-    Encoder over all resolution levels, then a top-down chain of latent levels
-    p(z_l | z_{l+1}, x). Latent level l lives at resolution level l (0 = full
-    resolution), so latent_levels=L puts latents on the L finest levels.
-    Resolution levels coarser than the deepest latent only feed it context.
-    NOTE: the original PHiSeg does the opposite (latents on the coarsest
-    levels); see PHiSegLatentNet. Kept so checkpoints trained with it load.
-    """
-    def __init__(self, in_ch, num_filters, latent_levels, zdim, no_convs=2):
-        super().__init__()
-        R = len(num_filters)
-        assert 1 <= latent_levels <= R, "latent_levels must be between 1 and len(num_filters)"
-        self.L = latent_levels
-
-        self.down_blocks = nn.ModuleList()
-        self.downsamplers = nn.ModuleList()
-        prev = in_ch
-        for r, nf in enumerate(num_filters):
-            if r > 0:
-                self.downsamplers.append(nn.Conv3d(prev, prev, kernel_size=2, stride=2))
-            self.down_blocks.append(ConvBlock3D(prev, nf, no_convs=no_convs))
-            prev = nf
-
-        # Upward context path from the coarsest level to the deepest latent level.
-        self.context_blocks = nn.ModuleDict({
-            str(r): ConvBlock3D(num_filters[r] + num_filters[r + 1], num_filters[r], no_convs=no_convs)
-            for r in range(latent_levels - 1, R - 1)
-        })
-
-        self.heads = nn.ModuleList([
-            GaussianHead(
-                num_filters[l] + (zdim if l < latent_levels - 1 else 0),
-                num_filters[l], zdim, no_convs=no_convs,
-            )
-            for l in range(latent_levels)
-        ])
-
-    def encode(self, x):
-        feats = []
-        h = x
-        for r, block in enumerate(self.down_blocks):
-            if r > 0:
-                h = self.downsamplers[r - 1](h)
-            h = block(h)
-            feats.append(h)
-
-        for r in reversed(range(self.L - 1, len(feats) - 1)):
-            feats[r] = self.context_blocks[str(r)](
-                torch.cat([feats[r], upsample_to(feats[r + 1], feats[r])], dim=1)
-            )
-        return feats[:self.L]
-
-    def latents(self, feats, z_given=None, use_mean=False):
-        """
-        Walk the latent levels top-down. Each level is conditioned on the z of
-        the level above: z_given if provided (the prior is evaluated along the
-        posterior's samples during training), else its mean or a fresh sample.
-        """
-        dists = [None] * self.L
-        zs = [None] * self.L
-        for l in reversed(range(self.L)):
-            inp = feats[l]
-            if l < self.L - 1:
-                inp = torch.cat([inp, upsample_to(zs[l + 1], inp)], dim=1)
-            dists[l] = self.heads[l](inp)
-            if z_given is not None:
-                zs[l] = z_given[l]
-            elif use_mean:
-                zs[l] = dists[l].mean
-            else:
-                zs[l] = dists[l].rsample()
-        return dists, zs
-
-
-class LikelihoodNet(nn.Module):
-    """
-    Decoder for the "finest" layout. The image only reaches it through z.
-    Logits are residual across levels: each level refines the upsampled
-    logits of the level below; logits[0] is the full-resolution output.
-    """
-    def __init__(self, num_filters, latent_levels, zdim, num_classes, no_convs=2):
-        super().__init__()
-        L = latent_levels
-        self.z_blocks = nn.ModuleList([
-            ConvBlock3D(zdim, num_filters[l], no_convs=no_convs) for l in range(L)
-        ])
-        self.combine = nn.ModuleList([
-            ConvBlock3D(num_filters[l] + num_filters[l + 1], num_filters[l], no_convs=no_convs)
-            for l in range(L - 1)
-        ])
-        self.seg_heads = nn.ModuleList([
-            nn.Conv3d(num_filters[l], num_classes, kernel_size=1) for l in range(L)
-        ])
-
-    def forward(self, zs):
-        L = len(zs)
-        logits = [None] * L
-        h = self.z_blocks[L - 1](zs[L - 1])
-        logits[L - 1] = self.seg_heads[L - 1](h)
-        for l in reversed(range(L - 1)):
-            h = self.combine[l](
-                torch.cat([self.z_blocks[l](zs[l]), upsample_to(h, zs[l])], dim=1)
-            )
-            logits[l] = self.seg_heads[l](h) + upsample_to(logits[l + 1], zs[l])
-        return logits
-
-
 # -----------------------
-# "original" layout (as in baumgach/PHiSeg-code)
+# Prior / posterior and likelihood
 # -----------------------
 
 SIGMA_FLOOR = 1e-5   # softplus can underflow to 0 in the far negative range
@@ -320,38 +192,29 @@ class PHiSegLikelihood(nn.Module):
 # -----------------------
 
 class PHiSeg3D(nn.Module):
-    def __init__(self, input_channels=1, num_classes=4, num_filters=None,
-                 latent_levels=5, zdim=2, beta=1.0, deep_supervision=True,
-                 no_convs_per_block=2, layout="finest", kl_level_base=1.0):
+    """layout: only "original" (the value checkpoints record in model_config)."""
+
+    def __init__(self, input_channels=1, num_classes=2, num_filters=None,
+                 latent_levels=3, zdim=2, beta=1.0, deep_supervision=True,
+                 no_convs_per_block=2, layout="original", kl_level_base=1.0):
         super().__init__()
         if num_filters is None:
             num_filters = [16, 32, 64, 128, 256]
-        assert layout in ("finest", "original")
+        assert layout == "original"
 
         self.num_classes = num_classes
         self.latent_levels = latent_levels
         self.beta = beta
         self.deep_supervision = deep_supervision
-        self.layout = layout
         self.kl_level_weights = [kl_level_base ** l for l in range(latent_levels)]
 
-        if layout == "original":
-            # Encoder: 3 convs per level as in the original; decoder: 2.
-            self.prior = PHiSegLatentNet(
-                input_channels, num_filters, latent_levels, zdim, no_convs=3)
-            self.posterior = PHiSegLatentNet(
-                input_channels + num_classes, num_filters, latent_levels, zdim, no_convs=3)
-        else:
-            self.prior = HierarchicalLatentNet(
-                input_channels, num_filters, latent_levels, zdim, no_convs_per_block)
-            self.posterior = HierarchicalLatentNet(
-                input_channels + num_classes, num_filters, latent_levels, zdim, no_convs_per_block)
-        if layout == "original":
-            self.likelihood = PHiSegLikelihood(
-                num_filters, latent_levels, zdim, num_classes, no_convs_per_block)
-        else:
-            self.likelihood = LikelihoodNet(
-                num_filters, latent_levels, zdim, num_classes, no_convs_per_block)
+        # Encoder: 3 convs per level as in the original; decoder: 2.
+        self.prior = PHiSegLatentNet(
+            input_channels, num_filters, latent_levels, zdim, no_convs=3)
+        self.posterior = PHiSegLatentNet(
+            input_channels + num_classes, num_filters, latent_levels, zdim, no_convs=3)
+        self.likelihood = PHiSegLikelihood(
+            num_filters, latent_levels, zdim, num_classes, no_convs_per_block)
 
     # --------------------------------------------------
     # Core forward pass
@@ -367,24 +230,20 @@ class PHiSeg3D(nn.Module):
         if training:
             assert segm is not None, "segm required during training"
             # class indices -> one-hot, or soft class probabilities as given
-            segm_onehot = segm_probs(segm, self.num_classes).to(patch.dtype)
-            if self.layout == "original":
-                segm_onehot = segm_onehot - 0.5      # centred, as in the original
+            segm_onehot = segm_probs(segm, self.num_classes).to(patch.dtype) - 0.5   # centred, as in the original
             self.posterior_feats = self.posterior.encode(torch.cat([patch, segm_onehot], dim=1))
             self.posterior_dists, self.z_posterior = self.posterior.latents(self.posterior_feats)
             self.prior_dists, _ = self.prior.latents(self.prior_feats, z_given=self.z_posterior)
 
     def decode(self, zs):
-        """Full-resolution logits for every level; [0] is the final output.
-        For the original layout these are the coarse-to-fine partial sums."""
-        if self.layout == "original":
-            s = self.likelihood(zs, self.out_size)
-            accum = [None] * len(s)
-            accum[-1] = s[-1]
-            for l in reversed(range(len(s) - 1)):
-                accum[l] = accum[l + 1] + s[l]
-            return accum
-        return self.likelihood(zs)
+        """Full-resolution logits for every level, the coarse-to-fine partial
+        sums; [0] is the final output."""
+        s = self.likelihood(zs, self.out_size)
+        accum = [None] * len(s)
+        accum[-1] = s[-1]
+        for l in reversed(range(len(s) - 1)):
+            accum[l] = accum[l + 1] + s[l]
+        return accum
 
     # --------------------------------------------------
     # Sampling — inference
@@ -416,9 +275,8 @@ class PHiSeg3D(nn.Module):
         CE is summed over voxels (averaged over the batch), as in
         ProbabilisticUnet3D, so beta is on the same scale. kl_levels and kl
         are unweighted (for logging); the loss uses the weights w_l.
-        Deep supervision: original layout — CE of each coarser partial sum
-        against the full-resolution labels; finest layout — CE of each level's
-        logits against average-pooled one-hot labels at its own resolution.
+        Deep supervision: CE of each coarser partial sum against the
+        full-resolution labels.
         """
         B = segm.shape[0]
 
@@ -440,16 +298,9 @@ class PHiSeg3D(nn.Module):
 
         self.deep_sup_loss = torch.zeros((), device=segm.device)
         if self.deep_supervision:
-            if self.layout == "original":
-                for l in range(1, len(logits)):
-                    self.deep_sup_loss = self.deep_sup_loss + F.cross_entropy(
-                        logits[l].float(), target, reduction="sum"
-                    ) / B
-            else:
-                for l in range(1, len(logits)):
-                    soft = F.adaptive_avg_pool3d(target, logits[l].shape[2:])
-                    self.deep_sup_loss = self.deep_sup_loss + F.cross_entropy(
-                        logits[l].float(), soft, reduction="sum"
-                    ) / B
+            for l in range(1, len(logits)):
+                self.deep_sup_loss = self.deep_sup_loss + F.cross_entropy(
+                    logits[l].float(), target, reduction="sum"
+                ) / B
 
         return self.reconstruction_loss + self.deep_sup_loss + self.beta * kl_weighted

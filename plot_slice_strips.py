@@ -25,27 +25,30 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 import dataloader_crop
-from method_io import METHODS, ORGANS, load_method_case, case_patient_id, root_dir
+from method_io import (METHODS, ORGANS, annotator_variance, case_patient_id, load_method_case,
+                       predicted_variance, root_dir)
 from plot_utils import SLOT_TITLES, ordered_slots
 # The conditioned ensemble's samples come out in this annotator order; the
 # annotators' row of the sample strips is put in the same order so that each
 # annotator stands above the sample conditioned on them.
 from train_conditioned_ensemble import RATERS
 
+
 def annotator_names(paths, organ):
     """mask_<organ>_<annotator>.nii(.gz) paths -> annotator names."""
     pre = f"mask_{organ}_"
     return [os.path.basename(p).lower()[len(pre):].split(".nii")[0] for p in paths]
 
-# Map: (function of the mean probability P, colour map, colour-scale max, the
-# value below which the overlay is transparent so the image shows, name). The
-# std / var cut-offs hide the same voxels (0.02 std = 0.0004 variance).
+
+# Map: (function of the mean probability P and the variance map V, colour map,
+# colour-scale max, the value below which the overlay is transparent so the image
+# shows, name). V is the article's variance map (method_io.annotator_variance /
+# predicted_variance); with the n/(n-1) factor it can exceed 0.25, so the scales
+# reach 0.3 (variance) and 0.55 (std). The std / var cut-offs hide the same voxels.
 STATS = {
-    "std":  (lambda p: np.sqrt(np.clip(p * (1 - p), 0, None)), "inferno", 0.5, 0.02,
-             "Std"),
-    "var":  (lambda p: np.clip(p * (1 - p), 0, None), "inferno", 0.25, 0.0004,
-             "Variance"),
-    "mean": (lambda p: p, "viridis", 1.0, 0.02, "Mean probability"),
+    "std":  (lambda p, v: np.sqrt(v), "inferno", 0.55, 0.02, "Std"),
+    "var":  (lambda p, v: v, "inferno", 0.3, 0.0004, "Variance"),
+    "mean": (lambda p, v: p, "viridis", 1.0, 0.02, "Mean probability"),
 }
 
 # Methods whose samples are draws from a distribution over segmentations (one per
@@ -75,7 +78,7 @@ def _window(image, box, zs):
     return np.percentile(image[box[0], box[1]][..., list(zs)], (1, 99))
 
 
-FS_SMALL, FS_LABEL, FS_TITLE = 10, 12, 15   # tick / slice labels, row and colour-bar labels, title
+FS_SMALL, FS_LABEL = 10, 12   # tick labels and notes; row, slice and colour-bar labels
 
 ALPHA_MAX  = 0.85   # opacity of the overlay at its strongest
 ALPHA_RAMP = 0.35   # ... reached at this fraction of the colour-scale max; below it the
@@ -85,22 +88,22 @@ ALPHA_RAMP = 0.35   # ... reached at this fraction of the colour-scale max; belo
 
 def _overlay(ax, image, overlay, box, z, lo, hi, cmap, vmax, show):
     """T2 slice with the map on top, its opacity rising with the value. Returns a
-    ScalarMappable for the colour bar."""
-    ax.imshow(image[box[0], box[1], z].T, cmap="gray", vmin=lo, vmax=hi)
+    ScalarMappable for the colour bar. The two are blended here into one opaque RGB
+    image, since EPS (PostScript) cannot draw transparent images."""
+    g = np.clip((image[box[0], box[1], z].T - lo) / max(hi - lo, 1e-8), 0, 1)[..., None]
     v = overlay[box[0], box[1], z].T
     norm = matplotlib.colors.Normalize(0, vmax)
-    rgba = plt.get_cmap(cmap)(norm(v))
-    rgba[..., 3] = np.where(v < show, 0, ALPHA_MAX * np.clip(v / (ALPHA_RAMP * vmax), 0, 1))
-    ax.imshow(rgba, interpolation="nearest")
+    rgb = plt.get_cmap(cmap)(norm(v))[..., :3]
+    a = np.where(v < show, 0, ALPHA_MAX * np.clip(v / (ALPHA_RAMP * vmax), 0, 1))[..., None]
+    ax.imshow((1 - a) * g + a * rgb, interpolation="none")
     ax.set_xticks([])
     ax.set_yticks([])
     return matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap)
 
 
-def plot_organ_strip(organ, image, rows, zs, box, title, out, stats=("mean", "var"), tile=0.85,
-                     notes=None):
-    """rows: [(label, mean probability map P (H, W, D))]. One block of columns per
-    map in `stats` (STATS[stat] of each P on the slices zs), side by side, each
+def plot_organ_strip(image, rows, zs, box, out, stats=("mean", "var"), tile=0.85, notes=None):
+    """rows: [(label, mean probability map P, variance map V)], each (H, W, D). One
+    block of columns per map in `stats` (STATS[stat] of P, V on the slices zs), side by side, each
     with its colour bar below. notes: one text per row (or None), written to the
     right of the row."""
     lo, hi = _window(image, box, zs)
@@ -117,8 +120,8 @@ def plot_organ_strip(organ, image, rows, zs, box, title, out, stats=("mean", "va
         if i:
             for ax in axes[:, c0 - 1]:
                 ax.axis("off")
-        for r, (label, p) in enumerate(rows):
-            m = stat_fn(p)
+        for r, (label, p, v) in enumerate(rows):
+            m = stat_fn(p, v)
             for c, z in enumerate(zs):
                 ax = axes[r, c0 + c]
                 sm = _overlay(ax, image, m, box, z, lo, hi, cmap, vmax, show)
@@ -134,7 +137,6 @@ def plot_organ_strip(organ, image, rows, zs, box, title, out, stats=("mean", "va
         cb.set_label(stat_name, fontsize=FS_LABEL)
         cb.ax.tick_params(labelsize=FS_SMALL)
     _write_notes(axes[:, -1], notes)
-    fig.suptitle(title, fontsize=FS_TITLE)
     _save(fig, out)
 
 
@@ -147,12 +149,13 @@ def _write_notes(last_col_axes, notes):
                     fontsize=FS_SMALL, linespacing=1.4)
 
 
-def map_scores(p, t):
-    """The whole-volume scores of a mean map p against the annotators' mean t, as
-    in evaluate_all.py: Soft Dice, and on the Bernoulli variance maps p(1-p) and
-    t(1-t) the bias (TUR: total predicted / total annotator variance), CoS and J_w."""
+def map_scores(p, t, u, v):
+    """The whole-volume scores of a method against the annotators, as in
+    evaluate_all.py: Soft Dice of the mean map p against the annotators' mean t,
+    and on the variance maps u (method) and v (annotators) the bias (total
+    predicted / total annotator variance), CoS and J_w."""
     p, t = p.astype(np.float64).ravel(), t.astype(np.float64).ravel()
-    u, v = p * (1 - p), t * (1 - t)
+    u, v = u.astype(np.float64).ravel(), v.astype(np.float64).ravel()
     return {"soft_dice": 2 * np.minimum(p, t).sum() / (p.sum() + t.sum()),
             "bias": u.sum() / v.sum(),
             "cos": (u * v).sum() / np.sqrt((u ** 2).sum() * (v ** 2).sum()),
@@ -176,7 +179,7 @@ def set_scores(samples, obs, thr=0.5, eps=1e-6):
     return {"ged": 2 * d_ab.mean() - off(dist(a, a)) - off(dist(b, b)), "hm": 1 - d_ab[r, c].mean()}
 
 
-def plot_sample_strip(image, gt_obs, method_samples, organs, title, out,
+def plot_sample_strip(image, gt_obs, method_samples, organs, out,
                       n_show=N_SHOWN_SAMPLES, tile=0.8, annotators=None):
     """Both organs in one figure: per organ a block with the annotators' masks and
     each method's first n_show samples (foreground probability) on the organ's
@@ -239,7 +242,6 @@ def plot_sample_strip(image, gt_obs, method_samples, organs, title, out,
                              [f"GED {s['ged']:.3f}\nHM-IoU {s['hm']:.3f}"])
         axes[row0, n_show // 2].set_title(organ.capitalize(), fontsize=FS_LABEL + 1, fontweight="bold")
         row0 += len(rows)
-    fig.suptitle(title, fontsize=FS_TITLE)
     if im is not None:
         cb = fig.colorbar(im, ax=axes, location="bottom", shrink=1.0, aspect=50, pad=0.01)
         cb.set_label("Foreground probability", fontsize=FS_LABEL)
@@ -251,41 +253,43 @@ def _save(fig, out):
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     fig.savefig(out, dpi=200, bbox_inches="tight")
     fig.savefig(out.replace(".png", ".pdf"), bbox_inches="tight")
+    fig.savefig(out.replace(".png", ".eps"), dpi=300, bbox_inches="tight")
     plt.close(fig)
 
 
-def plot_patient(image, gt_obs, method_means, method_samples, case_name, patient_id, out_dir,
-                 organs=ORGANS, n_slices=7, stats=("mean", "std"), annotators=None):
+def plot_patient(image, gt_obs, method_means, method_vars, method_samples, case_name, out_dir, organs=ORGANS, n_slices=7, stats=("mean", "std"), annotators=None):
     """All the per-patient figures.
 
     image          : (H, W, D) T2
     gt_obs         : {organ: (N, H, W, D)} annotators' masks
     annotators     : {organ: [annotator of each mask]} (see plot_sample_strip)
     method_means   : {method: {organ: (H, W, D)}} mean probability over the samples
+    method_vars    : {method: {organ: (H, W, D)}} variance map (method_io.predicted_variance)
     method_samples : {method: {organ: (S, H, W, D)}} samples of SAMPLE_METHODS (>= the shown ones)
     """
     gt_mean = {o: gt_obs[o].mean(axis=0) for o in organs}
+    gt_var = {o: annotator_variance(gt_obs[o]) for o in organs}
     n_obs = len(gt_obs[organs[0]])
     zs = slice_positions(gt_obs["prostate"].mean(axis=0), n_slices)
     box = crop_box(gt_obs["prostate"].mean(axis=0))
     for organ in organs:
-        rows = [(f"Annotators\n(n = {n_obs})", gt_mean[organ])]
-        rows += [(SLOT_TITLES.get(m, m).replace(". ", ".\n"), means[organ])
-                 for m, means in ((m, method_means[m]) for m in ordered_slots(method_means))
-                 if organ in means]
-        # Whole-volume scores of each method's mean map against the annotators' mean.
-        scores = [None] + [map_scores(p, gt_mean[organ]) for _, p in rows[1:]]
+        rows = [(f"Annotators\n(n = {n_obs})", gt_mean[organ], gt_var[organ])]
+        rows += [(SLOT_TITLES.get(m, m).replace(". ", ".\n"), method_means[m][organ],
+                  method_vars[m][organ])
+                 for m in ordered_slots(method_means) if organ in method_means[m]]
+        # Whole-volume scores of each method against the annotators.
+        scores = [None] + [map_scores(p, gt_mean[organ], u, gt_var[organ]) for _, p, u in rows[1:]]
         for stat in stats:      # one figure per map
             if stat == "mean":
                 notes = [s and f"Soft Dice\n{s['soft_dice']:.3f}" for s in scores]
             else:
                 notes = [s and f"Bias {s['bias']:.2f}\nCoS {s['cos']:.2f}\n$J_w$ {s['wjac']:.2f}"
                          for s in scores]
-            plot_organ_strip(organ, image, rows, zs, box, f"Slicewise {stat} {organ}",
+            plot_organ_strip(image, rows, zs, box,
                              os.path.join(out_dir, "slice_strips", f"{case_name}_{stat}_{organ}.png"),
                              (stat,), tile=0.95, notes=notes)
     if any(m in SAMPLE_METHODS for m in method_samples):
-        plot_sample_strip(image, gt_obs, method_samples, list(organs), "Samples",
+        plot_sample_strip(image, gt_obs, method_samples, list(organs),
                           os.path.join(out_dir, "sample_strips", f"{case_name}_samples.png"),
                           annotators=annotators)
 
@@ -310,16 +314,17 @@ def main():
     gt_obs = {o: item[o][:, 0].numpy() for o in ORGANS}                   # (N, H, W, D)
 
     case_name = f"case_{args.case}_b0"
-    means, samples = {}, {}
+    means, variances, samples = {}, {}, {}
     for m in ordered_slots(args.methods):
         s = load_method_case(METHODS[m], case_name, patient_id)
         if s is None:
             print(f"[{m}] no predictions for {case_name} - skipped")
             continue
         means[m] = {o: v.mean(axis=0) for o, v in s.items()}
+        variances[m] = {o: predicted_variance(m, v) for o, v in s.items()}
         if m in SAMPLE_METHODS:
             samples[m] = {o: v[:N_SHOWN_SAMPLES] for o, v in s.items()}
-    plot_patient(image, gt_obs, means, samples, case_name, patient_id, args.out_dir,
+    plot_patient(image, gt_obs, means, variances, samples, case_name, args.out_dir,
                  organs=args.organs, n_slices=args.n_slices, stats=args.stats,
                  annotators={o: annotator_names(ds.data[args.case][o], o) for o in ORGANS})
 

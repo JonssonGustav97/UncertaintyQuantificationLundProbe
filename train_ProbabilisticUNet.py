@@ -1,89 +1,59 @@
-import os
+"""
+Probabilistic U-Net (probabilisticUNet.ProbabilisticUnet3D) for one organ,
+trained on dataloader_crop with soft targets. Model selection, the LR schedule
+and early stopping follow the validation loss (the ELBO at the full beta).
+
+Run from scripts/ (multirun.py runs the configuration used):
+    python train_ProbabilisticUNet.py --organ prostate --lr 1e-4 --beta 1 --latent 8
+"""
 import argparse
-import csv
 import json
+import os
 from datetime import datetime
+
 import torch
 import torch.optim as optim
-from tqdm import tqdm
+from comet_ml import ExistingExperiment, Experiment
 from torch.utils.tensorboard import SummaryWriter
-import dataloaderV2
+from tqdm import tqdm
+
 import dataloader_crop
+from organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_class_index, to_soft_target
 from probabilisticUNet import ProbabilisticUnet3D
-from organ_labels import (ORGAN_CHOICES, ALL_ORGANS, num_classes, loader_target, exp_tag,
-                          to_class_index, to_soft_target, class_names as organ_class_names)
-from comet_ml import Experiment, ExistingExperiment
+from train_UNet import append_metrics_row
 
 
-def convert_labels(labels):
-    # dataloader concatenates as ["prostate", "urethra", "rectum"] → channels 0, 1, 2
-    prostate = labels[:, 0:1] > 0
-    urethra  = labels[:, 1:2] > 0
-    rectum   = labels[:, 2:3] > 0
+class DiceStats:
+    """Dice of the foreground (class 1), pooled over the validation set."""
 
-    prostate = prostate & (~urethra)
+    def __init__(self):
+        self.inter = self.denom = 0.0
 
-    labels_single = torch.zeros_like(labels[:, 0:1], dtype=torch.long)
+    def update(self, pred, target):
+        p, t = pred == 1, target == 1
+        self.inter += (p & t).sum().item()
+        self.denom += p.sum().item() + t.sum().item()
 
-    labels_single[prostate] = 1
-    labels_single[rectum]   = 2
-    labels_single[urethra]  = 3
+    def dice(self, eps=1e-6):
+        return (2.0 * self.inter + eps) / (self.denom + eps)
 
-    return labels_single
-
-
-def update_dice_stats(stats, pred, target, class_ids):
-    for class_id in class_ids:
-        pred_mask = (pred == class_id)
-        target_mask = (target == class_id)
-
-        stats[class_id]["intersection"] += (pred_mask & target_mask).sum().item()
-        stats[class_id]["denominator"] += (
-            pred_mask.sum().item() + target_mask.sum().item()
-        )
-
-
-def compute_dice_from_stats(stats, class_id, eps=1e-6):
-    intersection = stats[class_id]["intersection"]
-    denominator = stats[class_id]["denominator"]
-    return (2.0 * intersection + eps) / (denominator + eps)
-
-
-def append_metrics_row(metrics_path, row, fieldnames):
-    file_exists = os.path.exists(metrics_path)
-
-    with open(metrics_path, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-
-        if not file_exists:
-            writer.writeheader()
-
-        writer.writerow(row)
 
 if __name__ == "__main__":
-
-    # -------------------------------------------------
-    # Arguments
-    # -------------------------------------------------
     parser = argparse.ArgumentParser()
-
+    parser.add_argument("--organ", type=str, default=None, choices=ORGAN_CHOICES,
+                        help="Required unless resuming.")
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--beta", type=float, default=5)
     parser.add_argument("--latent", type=int, default=20)
     parser.add_argument("--convs_fcomb", type=int, default=12)
     parser.add_argument("--channels", type=str, default="16,32,64,128,256",
-                        help="Filters per level; the default matches the UNet.")
+                        help="Filters per level.")
     parser.add_argument("--epochs", type=int, default=500)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--patience", type=int, default=30)
     parser.add_argument("--run_id", type=str, default=None)
     parser.add_argument("--metrics_dir", type=str, default=None)
     parser.add_argument("--tensorboard_dir", type=str, default=None)
-    parser.add_argument("--data", type=str, default="crop",
-                        choices=["resize", "crop"],
-                        help="resize: dataloaderV2, volumes resampled to 256x256x64. "
-                             "crop: dataloader_crop, resampled to 1x1x2.5 mm and "
-                             "centre-cropped to 256x256x64.")
     parser.add_argument("--no_amp", action="store_true",
                         help="Disable bf16 autocast (on by default on CUDA).")
     parser.add_argument("--kl_warmup", type=float, default=10,
@@ -98,29 +68,21 @@ if __name__ == "__main__":
                         help="Checkpoint (.pth) to continue from, e.g. <run folder>/last.pth. "
                              "All other arguments except --root_dir are taken from the "
                              "checkpoint and the run continues in the same folder.")
-    parser.add_argument("--organ", type=str, default="multiclass", choices=ORGAN_CHOICES,
-                        help="multiclass: 4-class network (prostate without urethra). "
-                             "prostate / urethra / rectum: binary network for that organ "
-                             "(the prostate whole). See organ_labels.py.")
     parser.add_argument("--root_dir", type=str,
                         default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
                         help="Folder with basePart/. Defaults to $LUNDPROBE_ROOT. The cache "
                              "folder follows $LUNDPROBE_CACHE.")
 
     args = parser.parse_args()
+    if args.organ is None and not args.resume:
+        parser.error("--organ is required (unless --resume)")
     root_dir = args.root_dir          # machine-specific: never taken from a checkpoint
 
     resume_ckpt = None
     if args.resume:
         resume_path = args.resume
         resume_ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
-        if "args" not in resume_ckpt:
-            raise ValueError(
-                f"{resume_path} was saved before resume support was added "
-                "and has no training state; it cannot be resumed."
-            )
-        # Runs from before --organ existed were multiclass.
-        args = argparse.Namespace(**{"organ": "multiclass", **resume_ckpt["args"]})
+        args = argparse.Namespace(**resume_ckpt["args"])
         args.resume = resume_path
         args.root_dir = root_dir
     elif args.run_stamp is None:
@@ -144,13 +106,12 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda" and not args.no_amp
 
-
     # -------------------------------------------------
-    # Experiment folder
+    # Experiment folder and logging
     # -------------------------------------------------
     ch_str = "x".join(map(str, num_filters))
     exp_name = (
-        f"probunet{'_crop' if args.data == 'crop' else ''}{exp_tag(args.organ)}"
+        f"probunet_crop{exp_tag(args.organ)}"
         f"_lr{learning_rate}_beta{beta}_latent{latent_dim}"
         f"_fcomb{convs_fcomb}_ch{ch_str}_ce"
     )
@@ -187,7 +148,6 @@ if __name__ == "__main__":
         "batch_size": batch_size,
         "epochs": num_epochs,
         "patience": patience,
-        "data": args.data,
         "organ": args.organ,
         "loss": "ce_sum + beta*kl",
         "amp": "bf16" if use_amp else "off",
@@ -196,7 +156,6 @@ if __name__ == "__main__":
         "scheduler_patience": 10,
         "selection_metric": "val loss (ELBO at full beta)",
     })
-
 
     metrics_dir = args.metrics_dir or checkpoint_dir
     os.makedirs(metrics_dir, exist_ok=True)
@@ -212,48 +171,28 @@ if __name__ == "__main__":
     writer = SummaryWriter(log_dir=tensorboard_dir)
 
     metrics_fieldnames = [
-        "run_id",
-        "experiment",
-        "epoch",
-        "lr",
-        "beta",
-        "latent",
-        "convs_fcomb",
-        "channels",
-        "train_loss",
-        "val_loss",
-        "dice_prostate",
-        "dice_rectum",
-        "dice_urethra",
-        "dice_mean",
-        "val_kl",
-        "val_kl_spread",
-        "prior_mu_spread",
-        "post_mu_spread",
-        "prior_sigma",
+        "run_id", "experiment", "epoch",
+        "lr", "beta", "latent", "convs_fcomb", "channels",
+        "train_loss", "val_loss", "dice",
+        "val_kl", "val_kl_spread", "prior_mu_spread", "post_mu_spread", "prior_sigma",
         "is_best",
     ]
 
     # -------------------------------------------------
-    # Data
+    # Data and model
     # -------------------------------------------------
-    get_dataloaders = (dataloader_crop if args.data == "crop"
-                       else dataloaderV2).get_dataloaders
-    train_loader, val_loader = get_dataloaders(
+    train_loader, val_loader = dataloader_crop.get_dataloaders(
         root_dir=root_dir,
         batch_size=batch_size,
         num_workers=num_workers,
         dataset_type="basePart",
         min_annotations=1,
-        target_class=loader_target(args.organ),
+        target_class=args.organ,
     )
 
-    # -------------------------------------------------
-    # Model
-    # -------------------------------------------------
     model_config = dict(
         input_channels=1,
-        num_classes=num_classes(args.organ),
+        num_classes=NUM_CLASSES,
         num_filters=num_filters,
         latent_dim=latent_dim,
         no_convs_fcomb=convs_fcomb,
@@ -271,15 +210,12 @@ if __name__ == "__main__":
         min_lr=1e-7,
     )
 
-    class_names = organ_class_names(args.organ)
-
     # -------------------------------------------------
-    # Early stopping / model selection: validation loss (the ELBO, a proper
-    # objective), as the U-Nets use theirs. Dice of the prior samples is only
-    # logged: selecting on it favoured sharp, low-diversity checkpoints.
+    # Model selection and early stopping on the validation loss (the ELBO).
+    # Dice of the prior samples is only logged.
     # -------------------------------------------------
     best_val_loss = float("inf")
-    best_dice = -1.0          # logged only
+    best_dice = -1.0
     epochs_without_improve = 0
     global_step = 0
     start_epoch = 0
@@ -287,29 +223,23 @@ if __name__ == "__main__":
     if resume_ckpt is not None:
         model.load_state_dict(resume_ckpt["model_state_dict"])
         optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+        scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
         start_epoch = resume_ckpt["epoch"]
         best_dice = resume_ckpt["best_dice"]
+        best_val_loss = resume_ckpt["best_val_loss"]
+        epochs_without_improve = resume_ckpt["epochs_without_improve"]
         global_step = resume_ckpt["global_step"]
-        if "best_val_loss" in resume_ckpt:
-            scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
-            best_val_loss = resume_ckpt["best_val_loss"]
-            epochs_without_improve = resume_ckpt["epochs_without_improve"]
-        else:
-            # Run selected on Dice so far: its scheduler state and patience
-            # counter refer to Dice, so both start over on the loss.
-            print("Checkpoint selected on Dice; selection restarts on val loss.")
         print(f"Resumed from {args.resume} at epoch {start_epoch} "
               f"(best val loss {best_val_loss:.4f})")
         del resume_ckpt
 
-    def save_checkpoint(path, epoch, train_loss, val_loss, dice_mean):
+    def save_checkpoint(path, epoch, train_loss, val_loss, dice):
         torch.save({
             "epoch": epoch + 1,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
             "model_config": model_config,
-            "data": args.data,
             "args": {k: v for k, v in vars(args).items() if k != "resume"},
             "comet_key": experiment.get_key(),
             "best_dice": best_dice,
@@ -318,7 +248,7 @@ if __name__ == "__main__":
             "global_step": global_step,
             "train_loss": train_loss,
             "val_loss": val_loss,
-            "dice_mean": dice_mean,
+            "dice": dice,
         }, path)
 
     warmup_steps = kl_warmup * len(train_loader)
@@ -333,25 +263,16 @@ if __name__ == "__main__":
     # -------------------------------------------------
     try:
         for epoch in range(start_epoch, num_epochs):
-
-            # ---------------- TRAIN ----------------
             model.train()
             train_loss = 0.0
 
-            pbar = tqdm(
-                train_loader,
-                desc=f"Epoch {epoch+1}/{num_epochs} [Train]"
-            )
-
+            pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{num_epochs} [Train]")
             for batch in pbar:
                 images = batch["image"].to(device, non_blocking=True)
                 labels = batch["label"].to(device, non_blocking=True)
-
-                labels_single = to_class_index(labels, args.organ)
-                target = to_soft_target(labels, args.organ)   # soft CE target / posterior input
+                target = to_soft_target(labels)   # soft CE target and posterior input
 
                 optimizer.zero_grad(set_to_none=True)
-
                 model.beta = beta_at(global_step)
 
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
@@ -359,10 +280,7 @@ if __name__ == "__main__":
                     loss = model.elbo(target)
 
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(),
-                    grad_clip_max_norm
-                )
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_max_norm)
                 optimizer.step()
 
                 experiment.log_metrics({
@@ -373,7 +291,6 @@ if __name__ == "__main__":
                 }, step=global_step)
 
                 global_step += 1
-
                 train_loss += loss.item() * images.size(0)
 
                 pbar.set_postfix({
@@ -389,23 +306,14 @@ if __name__ == "__main__":
             model.beta = beta
             val_loss = 0.0
             val_kls, prior_mus, post_mus, prior_sigmas = [], [], [], []
-
-            dice_stats = {
-                class_id: {"intersection": 0.0, "denominator": 0.0}
-                for class_id in class_names
-            }
+            dice_stats = DiceStats()
 
             with torch.no_grad():
-                pbar_val = tqdm(
-                    val_loader,
-                    desc=f"Epoch {epoch + 1}/{num_epochs} [Val]"
-                )
-
+                pbar_val = tqdm(val_loader, desc=f"Epoch {epoch + 1}/{num_epochs} [Val]")
                 for batch in pbar_val:
                     images = batch["image"].to(device, non_blocking=True)
                     labels = batch["label"].to(device, non_blocking=True)
-                    labels_single = to_class_index(labels, args.organ)
-                    target = to_soft_target(labels, args.organ)   # soft CE target / posterior input
+                    target = to_soft_target(labels)
 
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                         model.forward(images, target, training=True)
@@ -424,13 +332,7 @@ if __name__ == "__main__":
                         ], dim=0).mean(dim=0)
 
                     pred = torch.argmax(sample_preds, dim=1, keepdim=True)
-
-                    update_dice_stats(
-                        dice_stats,
-                        pred,
-                        labels_single,
-                        class_names.keys()
-                    )
+                    dice_stats.update(pred, to_class_index(labels))
 
                     pbar_val.set_postfix({
                         "loss": f"{loss.item():.4f}",
@@ -448,21 +350,13 @@ if __name__ == "__main__":
                 "post_mu_spread": torch.cat(post_mus).std(dim=0).mean().item(),
                 "prior_sigma": torch.cat(prior_sigmas).mean().item(),
             }
-
-            dice_per_class = {
-                cid: compute_dice_from_stats(dice_stats, cid)
-                for cid in class_names
-            }
-            dice_mean = sum(dice_per_class.values()) / len(dice_per_class)
-            # By organ name; organs this run does not segment are NaN.
-            dice_by_organ = {o: float("nan") for o in ALL_ORGANS}
-            dice_by_organ.update({class_names[c]: d for c, d in dice_per_class.items()})
+            dice = dice_stats.dice()
 
             scheduler.step(val_loss)
 
             writer.add_scalar("Loss/train", train_loss, epoch)
             writer.add_scalar("Loss/validate", val_loss, epoch)
-            writer.add_scalar("Dice/val_mean", dice_mean, epoch)
+            writer.add_scalar("Dice/val", dice, epoch)
             for name, value in latent_stats.items():
                 writer.add_scalar(f"Latent/{name}", value, epoch)
             writer.flush()
@@ -470,8 +364,7 @@ if __name__ == "__main__":
             experiment.log_metrics({
                 "train_loss": train_loss,
                 "val_loss": val_loss,
-                **{f"dice_{class_names[c]}": d for c, d in dice_per_class.items()},
-                "dice_mean": dice_mean,
+                "dice": dice,
                 "learning_rate": optimizer.param_groups[0]["lr"],
                 **latent_stats,
             }, step=epoch)
@@ -487,24 +380,12 @@ if __name__ == "__main__":
                 "channels": args.channels,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
-                "dice_prostate": dice_by_organ["prostate"],
-                "dice_rectum": dice_by_organ["rectum"],
-                "dice_urethra": dice_by_organ["urethra"],
-                "dice_mean": dice_mean,
+                "dice": dice,
                 **latent_stats,
                 "is_best": False,
             }
 
-            print(
-                f"Epoch {epoch+1} | "
-                f"Train {train_loss:.4f} | "
-                f"Val {val_loss:.4f} | "
-                f"Dice P/R/U: "
-                f"{dice_by_organ['prostate']:.4f} / "
-                f"{dice_by_organ['rectum']:.4f} / "
-                f"{dice_by_organ['urethra']:.4f} | "
-                f"mean {dice_mean:.4f}"
-            )
+            print(f"Epoch {epoch+1} | Train {train_loss:.4f} | Val {val_loss:.4f} | Dice {dice:.4f}")
             print(
                 f"  Latent | KL {latent_stats['val_kl']:.3f} "
                 f"(spread {latent_stats['val_kl_spread']:.3f}) | "
@@ -514,47 +395,30 @@ if __name__ == "__main__":
                 f"beta {beta_at(global_step):.3g}"
             )
 
-            # -------------------------------------------------
-            # Save best model
-            # -------------------------------------------------
-            best_dice = max(best_dice, dice_mean)
+            best_dice = max(best_dice, dice)
             if val_loss < best_val_loss:
-
                 best_val_loss = val_loss
                 epochs_without_improve = 0
                 metrics_row["is_best"] = True
-
-                best_path = os.path.join(checkpoint_dir, "best_model.pth")
-                save_checkpoint(best_path, epoch, train_loss, val_loss, dice_mean)
-
+                save_checkpoint(os.path.join(checkpoint_dir, "best_model.pth"),
+                                epoch, train_loss, val_loss, dice)
                 with open(best_metrics_path, "w") as f:
                     json.dump(metrics_row, f, indent=2)
-
                 print("New best model saved.")
-
             else:
                 epochs_without_improve += 1
-                print(
-                    f"No improvement for "
-                    f"{epochs_without_improve}/{patience} epochs"
-                )
+                print(f"No improvement for {epochs_without_improve}/{patience} epochs")
 
             append_metrics_row(metrics_path, metrics_row, metrics_fieldnames)
 
-            save_checkpoint(
-                os.path.join(checkpoint_dir, "last.pth"),
-                epoch, train_loss, val_loss, dice_mean,
-            )
-
+            # Latest state every epoch (what --resume should normally use), plus a
+            # regular checkpoint every 5 epochs.
+            save_checkpoint(os.path.join(checkpoint_dir, "last.pth"),
+                            epoch, train_loss, val_loss, dice)
             if (epoch + 1) % 5 == 0:
-                save_checkpoint(
-                    os.path.join(checkpoint_dir, f"epoch_{epoch+1}.pth"),
-                    epoch, train_loss, val_loss, dice_mean,
-                )
+                save_checkpoint(os.path.join(checkpoint_dir, f"epoch_{epoch+1}.pth"),
+                                epoch, train_loss, val_loss, dice)
 
-            # -------------------------------------------------
-            # Early stopping
-            # -------------------------------------------------
             if epochs_without_improve >= patience:
                 print("Early stopping triggered.")
                 break

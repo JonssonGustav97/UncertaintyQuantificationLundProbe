@@ -1,35 +1,30 @@
-import os
-import sys
+"""
+U-Net for one organ (the baseline, MC-Dropout and TTA network), trained on
+dataloader_crop with soft targets. Optimiser, schedule, validation and stopping
+as in train_common.py.
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
+Run from scripts/ (multirun_unet.py runs the configurations used):
+    python train_UNet.py --organ prostate --arch basicunet --channels 16,64,128,256,512
+"""
 import argparse
 import csv
 import json
+import os
+
 import torch
 import torch.nn.functional as F
-import torch.optim as optim
-from tqdm import tqdm
 from comet_ml import Experiment
+from tqdm import tqdm
 
-import dataloaderV2
 import dataloader_crop
-from organ_labels import (ORGAN_CHOICES, ALL_ORGANS, class_names, num_classes,
-                          loader_target, exp_tag, to_class_index, to_soft_target)
-from train_common import (LR, WEIGHT_DECAY, EPOCHS, VAL_EVERY, VAL_PATIENCE, ARCHS,
-                          build_seg_net, make_optimizer, is_val_epoch, validate_patients,
-                          SELECT_ON)
+from organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_soft_target
+from train_common import (ARCHS, EPOCHS, LR, SELECT_ON, VAL_EVERY, VAL_PATIENCE, WEIGHT_DECAY,
+                          build_seg_net, is_val_epoch, make_optimizer, validate_patients)
 
-
-# -------------------------------------------------
-# Padded forward pass
-# -------------------------------------------------
 
 def forward_padded(model, x, multiple):
     """Zero-pad every spatial dim of x up to a multiple of `multiple`, run the
-    model and crop the output back. The UNet halves each dim once per stride,
-    so e.g. 88 slices can't go through a 4-stride UNet as is; the padding is
-    removed again so loss and predictions only see real voxels."""
+    model and crop the output back, so loss and predictions only see real voxels."""
     spatial = x.shape[2:]
     pads    = [(-s) % multiple for s in spatial]
     if not any(pads):
@@ -45,56 +40,6 @@ def forward_padded(model, x, multiple):
     return out[tuple(idx)]
 
 
-# -------------------------------------------------
-# Label conversion  (matches train_multiclass_ProbUnet.py)
-# 0=background  1=prostate (minus urethra)  2=rectum  3=urethra
-# -------------------------------------------------
-
-def convert_labels(labels):
-    """
-    Input : (B, 3, H, W, D) float  — channels [prostate, urethra, rectum]
-    Output: (B, 1, H, W, D) long   — 0=bg 1=prostate 2=rectum 3=urethra
-    Prostate channel has urethra voxels carved out before assignment.
-    """
-    prostate = labels[:, 0:1] > 0
-    urethra  = labels[:, 1:2] > 0
-    rectum   = labels[:, 2:3] > 0
-
-    prostate = prostate & (~urethra)   # prostate = prostate - urethra
-
-    out = torch.zeros_like(labels[:, 0:1], dtype=torch.long)
-    out[prostate] = 1
-    out[rectum]   = 2
-    out[urethra]  = 3
-    return out
-
-
-# -------------------------------------------------
-# Dice helpers
-# -------------------------------------------------
-
-CLASS_IDS  = {1: "prostate", 2: "rectum", 3: "urethra"}
-
-
-def update_dice_stats(stats, pred, target):
-    for cid in CLASS_IDS:
-        pm = (pred == cid)
-        tm = (target == cid)
-        stats[cid]["intersection"] += (pm & tm).sum().item()
-        stats[cid]["denominator"]  += pm.sum().item() + tm.sum().item()
-
-
-def dice_from_stats(stats, eps=1e-6):
-    return {
-        name: (2.0 * stats[cid]["intersection"] + eps) / (stats[cid]["denominator"] + eps)
-        for cid, name in CLASS_IDS.items()
-    }
-
-
-def empty_stats():
-    return {cid: {"intersection": 0.0, "denominator": 0.0} for cid in CLASS_IDS}
-
-
 def soft_dice_loss(probs, target, eps=1e-6):
     """1 - soft Dice of the softmax against the (soft) target, per foreground
     class (background left out), summed over the whole batch and averaged over
@@ -106,10 +51,6 @@ def soft_dice_loss(probs, target, eps=1e-6):
     return 1 - ((2 * inter + eps) / (denom + eps)).mean()
 
 
-# -------------------------------------------------
-# CSV helper
-# -------------------------------------------------
-
 def append_metrics_row(path, row, fieldnames):
     exists = os.path.exists(path)
     with open(path, "a", newline="") as f:
@@ -119,15 +60,9 @@ def append_metrics_row(path, row, fieldnames):
         w.writerow(row)
 
 
-# -------------------------------------------------
-# Main
-# -------------------------------------------------
-
 if __name__ == "__main__":
-
-    # Optimiser, schedule, validation and stopping as in DrDryg/lundprobe-uncertainty:
-    # see train_common.py.
     parser = argparse.ArgumentParser()
+    parser.add_argument("--organ",         type=str,   required=True, choices=ORGAN_CHOICES)
     parser.add_argument("--lr",            type=float, default=LR)
     parser.add_argument("--weight_decay",  type=float, default=WEIGHT_DECAY)
     parser.add_argument("--batch",         type=int,   default=2)
@@ -137,30 +72,19 @@ if __name__ == "__main__":
                         help="Early stopping: validations (= epochs) without improvement of the val loss.")
     parser.add_argument("--val_every",     type=int,   default=VAL_EVERY)
     parser.add_argument("--dropout",       type=float, default=0.3)
-    parser.add_argument("--norm",          type=str,   default="instance", choices=["instance", "batch"],
-                        help="instance (as DrDryg) or batch (the earlier runs).")
+    parser.add_argument("--norm",          type=str,   default="instance", choices=["instance", "batch"])
     parser.add_argument("--arch",          type=str,   default="unet", choices=ARCHS,
-                        help="unet: MONAI UNet (the earlier runs). basicunet: MONAI BasicUNet, "
-                             "without UNet's checkerboard and capped output (train_common.build_seg_net).")
+                        help="unet: MONAI UNet. basicunet: MONAI BasicUNet (train_common.build_seg_net).")
     parser.add_argument("--num_res_units", type=int,   default=2,
                         help="UNet only.")
     parser.add_argument("--channels",      type=str,   default="32,64,128,256,512",
-                        help="Comma-separated UNet channel sizes, e.g. 32,64,128,256,512")
+                        help="Comma-separated channel sizes per level.")
     parser.add_argument("--run_id",        type=str,   default=None)
     parser.add_argument("--metrics_dir",   type=str,   default=None)
     parser.add_argument("--root_dir",      type=str,
                         default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
                         help="Folder with basePart/ and extendedPart/. Defaults to $LUNDPROBE_ROOT. "
-                             "The cache folder follows $LUNDPROBE_CACHE (see dataloaderV2).")
-    parser.add_argument("--data",          type=str,   default="crop",
-                        choices=["crop"],
-                        help="crop: dataloader_crop, 1x1x2.5 mm, centre 256x256x64 (the validation "
-                             "against the rater mean needs it).")
-    parser.add_argument("--organ",         type=str,   default="multiclass",
-                        choices=ORGAN_CHOICES,
-                        help="multiclass: one 4-class network (prostate without urethra). "
-                             "prostate / urethra / rectum: one binary network for that organ "
-                             "(the prostate whole). See organ_labels.py.")
+                             "The cache folder follows $LUNDPROBE_CACHE.")
     parser.add_argument("--num_workers",   type=int,   default=8)
     parser.add_argument("--no_amp",        action="store_true",
                         help="Disable bf16 autocast (on by default on CUDA).")
@@ -176,10 +100,9 @@ if __name__ == "__main__":
         parser.error("--dice_weight must be in [0, 1]")
 
     channels = tuple(int(c.strip()) for c in args.channels.split(","))
-    strides  = (2,) * (len(channels) - 1)
     ch_str   = "x".join(str(c) for c in channels)
-    # Every spatial dim must survive len(strides) halvings.
-    pad_multiple = 2 ** len(strides)
+    # Every spatial dim must survive one halving per level below the top.
+    pad_multiple = 2 ** (len(channels) - 1)
 
     if not os.path.isdir(os.path.join(args.root_dir, "basePart")):
         raise FileNotFoundError(
@@ -192,7 +115,6 @@ if __name__ == "__main__":
         f"_dropout{args.dropout}"
         f"{'_basic' if args.arch == 'basicunet' else f'_res{args.num_res_units}'}_ch{ch_str}"
         f"_ce{'_in' if args.norm == 'instance' else ''}"
-        # CE-only runs keep their old names.
         f"{f'_dice{args.dice_weight}' if args.dice_weight > 0 else ''}"
     )
     checkpoint_dir = os.path.join("checkpoints", exp_name)
@@ -203,9 +125,6 @@ if __name__ == "__main__":
     metrics_path      = os.path.join(metrics_dir, f"{exp_name}_metrics.csv")
     best_metrics_path = os.path.join(metrics_dir, f"{exp_name}_best_metrics.json")
 
-    # -------------------------------------------------
-    # Comet
-    # -------------------------------------------------
     experiment = Experiment(
         api_key=os.getenv("COMET_API_KEY"),
         project_name=os.getenv("COMET_PROJECT_NAME"),
@@ -227,7 +146,6 @@ if __name__ == "__main__":
         "patience":      f"{args.patience} validations",
         "val_every":     args.val_every,
         "selection":     "val loss ((1 - w) BCE + w Dice loss) vs rater mean (whole volumes), every epoch",
-        "data":          args.data,
         "organ":         args.organ,
         "loss":          ("ce (soft target)" if args.dice_weight == 0 else
                           f"{1 - args.dice_weight:g} * ce + {args.dice_weight:g} * soft dice (soft target)"),
@@ -235,17 +153,15 @@ if __name__ == "__main__":
         "image":         "T2 / median body intensity",
     })
 
-    # -------------------------------------------------
-    # Data: training samples per (patient, annotator); validation per patient
-    # against the mean of its annotators
-    # -------------------------------------------------
+    # Training samples per (patient, annotator); validation per patient against
+    # the mean of its annotators.
     train_loader, _ = dataloader_crop.get_dataloaders(
         root_dir=args.root_dir,
         batch_size=args.batch,
         num_workers=args.num_workers,
         dataset_type="basePart",
         min_annotations=1,
-        target_class=loader_target(args.organ),   # None: all three masks
+        target_class=args.organ,
     )
     val_loader = dataloader_crop.get_val_patient_loader(args.root_dir, num_workers=args.num_workers)
     print(f"Validation: {len(val_loader.dataset)} patients, every {args.val_every} epochs")
@@ -261,13 +177,10 @@ if __name__ == "__main__":
     print("AMP:", "bf16" if use_amp else "off (float32)")
     experiment.log_parameter("amp", "bf16" if use_amp else "off")
 
-    # -------------------------------------------------
-    # Model
-    # -------------------------------------------------
     model = build_seg_net(
         args.arch,
         in_channels=1,
-        out_channels=num_classes(args.organ),   # 4 (multiclass) or 2 (bg, organ)
+        out_channels=NUM_CLASSES,
         channels=channels,
         dropout=args.dropout,
         norm=args.norm,
@@ -275,15 +188,12 @@ if __name__ == "__main__":
     ).to(device)
 
     optimizer, scheduler = make_optimizer(model, args.lr, args.weight_decay, args.epochs)
-    # Voxel-wise cross-entropy, plus a soft Dice term when --dice_weight > 0:
-    # (1 - w) * CE + w * Dice loss.
     ce_loss = torch.nn.CrossEntropyLoss()
     w_dice  = args.dice_weight
 
-    # Soft targets: with dataloader_crop the label is the fraction of each
-    # voxel inside the annotator's contour (organ_labels.to_soft_target).
     def criterion(outputs, labels):
-        target = to_soft_target(labels, args.organ)
+        """(1 - w) * CE + w * Dice loss against the soft target."""
+        target = to_soft_target(labels)
         loss = (1 - w_dice) * ce_loss(outputs, target)
         if w_dice > 0:
             loss = loss + w_dice * soft_dice_loss(torch.softmax(outputs, dim=1), target)
@@ -300,8 +210,7 @@ if __name__ == "__main__":
     fieldnames = [
         "run_id", "experiment", "epoch",
         "lr", "batch", "dropout", "num_res_units", "channels",
-        "train_loss", "val_loss", "val_bce", "val_mse",
-        "dice_prostate", "dice_rectum", "dice_urethra",
+        "train_loss", "val_loss", "val_bce", "val_mse", "dice",
         "is_best",
     ]
 
@@ -310,7 +219,7 @@ if __name__ == "__main__":
             "epoch":            epoch,
             "model_state_dict": model.state_dict(),
             "organ":            args.organ,
-            "out_channels":     num_classes(args.organ),
+            "out_channels":     NUM_CLASSES,
             "channels":         args.channels,
             "arch":             args.arch,
             "num_res_units":    args.num_res_units,
@@ -324,13 +233,9 @@ if __name__ == "__main__":
     no_improve  = 0
     global_step = 0
 
-    # -------------------------------------------------
-    # Training loop (epochs counted from 1)
-    # -------------------------------------------------
+    # Epochs counted from 1.
     try:
         for epoch in range(1, args.epochs + 1):
-
-            # ---- TRAIN ----
             model.train()
             train_loss = 0.0
             pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{args.epochs} [Train]")
@@ -358,13 +263,11 @@ if __name__ == "__main__":
                 print(f"Epoch {epoch} | Train {train_loss:.5f} | lr {lr_now:.2e}")
                 continue
 
-            # ---- VAL: whole volumes vs the rater mean ----
+            # Whole volumes against the rater mean; the val loss is the training
+            # loss against it: (1 - w) * BCE + w * Dice loss.
             model.eval()
             val = validate_patients(predict_softmax, tqdm(val_loader, desc=f"Epoch {epoch} [Val]"),
                                     args.organ, device)
-            dice = {o: val.get(f"dice_{o}", float("nan")) for o in ALL_ORGANS}
-            # Validation loss = the training loss against the rater mean:
-            # (1 - w) * BCE + w * Dice loss (w = 0: the BCE alone, as before).
             val_loss = (1 - w_dice) * val[SELECT_ON] + w_dice * val["dice_loss"]
 
             experiment.log_metrics({
@@ -373,7 +276,7 @@ if __name__ == "__main__":
                 "val_mse":       val["mse"],
                 "val_dice_loss": val["dice_loss"],
                 "val_loss":      val_loss,
-                **{f"dice_{o}": d for o, d in dice.items() if d == d},
+                "dice":          val["dice"],
                 "learning_rate": lr_now,
             }, step=epoch)
 
@@ -390,16 +293,14 @@ if __name__ == "__main__":
                 "val_loss":      val_loss,
                 "val_bce":       val["bce"],
                 "val_mse":       val["mse"],
-                "dice_prostate": dice["prostate"],
-                "dice_rectum":   dice["rectum"],
-                "dice_urethra":  dice["urethra"],
+                "dice":          val["dice"],
                 "is_best":       False,
             }
 
             print(
                 f"Epoch {epoch} | Train {train_loss:.5f} | val loss {val_loss:.6f} | BCE {val['bce']:.6f} | "
-                f"Dice loss {val['dice_loss']:.4f} | MSE {val['mse']:.6f} | "
-                f"P={dice['prostate']:.4f}  U={dice['urethra']:.4f} | lr {lr_now:.2e}"
+                f"Dice loss {val['dice_loss']:.4f} | MSE {val['mse']:.6f} | Dice {val['dice']:.4f} | "
+                f"lr {lr_now:.2e}"
             )
 
             save(os.path.join(checkpoint_dir, "last_model.pth"), epoch, val_bce=val["bce"], val_mse=val["mse"])
@@ -409,8 +310,7 @@ if __name__ == "__main__":
                 row["is_best"] = True
                 save(os.path.join(checkpoint_dir, "best_model.pth"), epoch,
                      train_loss=train_loss, val_loss=val_loss, val_bce=val["bce"], val_mse=val["mse"],
-                     val_dice_loss=val["dice_loss"], dice_prostate=dice["prostate"], dice_rectum=dice["rectum"],
-                     dice_urethra=dice["urethra"])
+                     val_dice_loss=val["dice_loss"], dice=val["dice"])
                 with open(best_metrics_path, "w") as f:
                     json.dump({**row, "dice_weight": args.dice_weight, "val_dice_loss": val["dice_loss"]}, f, indent=2)
                 print(f"  New best model saved (val loss {best_val:.6f}).")

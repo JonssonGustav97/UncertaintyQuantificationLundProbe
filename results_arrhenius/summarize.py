@@ -5,20 +5,31 @@ evaluation; cosine, wJ and the pooled bias (sum of predicted over
 sum of observer variance) from its <method>_bernoulli evaluation, i.e. on the
 Bernoulli std map (MCD: its aleatoric part), as in the Dice-weight sweep.
 
-Run from scripts/:  python results_arrhenius/summarize.py
-Writes results_arrhenius/summary.csv.
+Run from scripts/:  python results_arrhenius/summarize.py [--set test|dev|all]
+Writes results_arrhenius/summary<suffix>.csv (suffix of the set, method_io.EVAL_SETS;
+the 30 final test patients, the default, have none).
 """
+import argparse
 import os
+import sys
 
 import numpy as np
 import pandas as pd
 
 R = os.path.dirname(os.path.abspath(__file__))
-# "All methods": the joint evaluation (evaluate_all.py's default, every chosen model:
-# the U-Net family at Dice w 0, PHiSeg = zdim 6, beta 2). Then the U-Net family per Dice weight.
-EVALS = [("All methods", os.path.join(R, "eval_all_methods"),
+sys.path.insert(0, os.path.dirname(R))
+from method_io import EVAL_SETS, eval_dir, sweep_eval_name  # noqa: E402
+
+_p = argparse.ArgumentParser()
+_p.add_argument("--set", default="test", choices=list(EVAL_SETS))
+SET = _p.parse_args().set
+SUFFIX = EVAL_SETS[SET][1]
+# "All methods": the joint evaluation of the patient set (evaluate_all.py --set, every
+# chosen model: the U-Net family at Dice w 0, PHiSeg = zdim 6, beta 2), then the
+# U-Net family per Dice weight (unet_dice/dice<w>/<sweep_eval_name>, where evaluated).
+EVALS = [("All methods", eval_dir(SET),
           ["baseline", "mcd", "tta", "condunet", "probunet", "phiseg", "flowssn"])]
-EVALS += [(f"U-Net family, Dice w {w}", os.path.join(R, "unet_dice", f"dice{w}", "eval"),
+EVALS += [(f"U-Net family, Dice w {w}", os.path.join(R, "unet_dice", f"dice{w}", sweep_eval_name(SET)),
            ["baseline", "mcd", "tta", "condunet"]) for w in ("0", "0.25", "0.5", "0.75", "1.0")]
 
 
@@ -49,7 +60,7 @@ for group, root, methods in EVALS:
                          "GED": col(b, f"ged_{o}").mean(),
                          "HM-IoU": col(b, f"hm_{o}").mean()})
 df = pd.DataFrame(rows)
-df.to_csv(os.path.join(R, "summary.csv"), index=False)
+df.to_csv(os.path.join(R, f"summary{SUFFIX}.csv"), index=False)
 pd.set_option("display.width", 220)
 for organ in ("prostate", "urethra"):
     print(f"\n=== {organ}  (better: Dice / Surface Dice up, HD95 down, ACE down, cosine up, wJ up, "

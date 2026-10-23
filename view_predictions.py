@@ -1,10 +1,10 @@
 """
-Interactive viewer for the test-set predictions in predictionsV2/, adapted from
-the viewer in DrDryg/lundprobe-uncertainty (src/lpu/viewer/viewer.py).
+Interactive viewer for the test-set predictions (method_io.METHODS), adapted
+from the viewer in DrDryg/lundprobe-uncertainty (src/lpu/viewer/viewer.py).
 
 Per axial slice: MR image, observer probability (fraction of observers), the
 method's mean probability, the observers' uncertainty and the method's, both as
-a std, plus the patient's metrics from results_arrhenius/eval_all_methods/ (run evaluate_all.py first).
+a std, plus the patient's metrics from evaluate_all.py (--eval_root).
 
     python view_predictions.py --method phiseg --organ prostate
     python view_predictions.py --method mcd --organ urethra --case 17 --full
@@ -38,7 +38,8 @@ import numpy as np  # noqa: E402
 from matplotlib.widgets import Slider  # noqa: E402
 
 import dataloader_crop  # noqa: E402
-from method_io import METHODS, ORGANS, case_patient_id, load_method_case  # noqa: E402
+from method_io import METHODS, ORGANS, case_patient_id, eval_dir, load_method_case  # noqa: E402
+from plot_utils import SLOT_TITLES as TITLES  # noqa: E402
 
 PROB_CMAP = "magma"
 UNC_CMAP = "viridis"
@@ -48,8 +49,6 @@ SLICE_MARGIN = 3
 U_MODES = [("total", "predicted uncertainty, total  sqrt(p(1-p))"),
            ("within", "predicted uncertainty, within samples"),
            ("between", "predicted uncertainty, between samples (sample std)")]
-TITLES = {"baseline": "Baseline U-Net", "mcd": "MCD", "ensemble": "Deep Ensembles", "tta": "TTA",
-          "condunet": "Cond. Ensemble", "probunet": "ProbUNet", "phiseg": "PHiSeg"}
 
 
 def show_slice(vol, z):
@@ -58,7 +57,7 @@ def show_slice(vol, z):
 
 
 def read_metrics(eval_root):
-    """{(method, std kind): {case_name: row}} from eval_resultsV2/<method>[_bernoulli]/."""
+    """{(method, std kind): {case_name: row}} from <eval_root>/<method>[_bernoulli]/."""
     out = {}
     for m in METHODS:
         for kind, folder in (("sample", m), ("bernoulli", f"{m}_bernoulli")):
@@ -290,22 +289,22 @@ if __name__ == "__main__":
     parser.add_argument("--full", action="store_true", help="Show the whole volume instead of a crop.")
     parser.add_argument("--crop_mm", type=int, default=15,
                         help="Margin in mm around the organ in the displayed box (min. 48 mm box).")
-    parser.add_argument("--eval_root",
-                        default=os.path.join(SCRIPTS_DIR, "results_arrhenius", "eval_all_methods"),
-                        help="Where the per-patient metrics are (default: evaluate_all.py's default output).")
+    parser.add_argument("--eval_root", default=eval_dir("test"),
+                        help="Where the per-patient metrics are (default: evaluate_all.py's output "
+                             "for the test set).")
     parser.add_argument("--root_dir",
                         default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"))
     args = parser.parse_args()
 
     data = Data(args.root_dir)
     metrics = read_metrics(args.eval_root)
-    # Only the methods and patients that have predictions in predictionsV2/.
+    # Only the methods and patients that have predictions.
     methods = [m for m in METHODS if any(data.has_pred(m, i) for i in range(len(data.pids)))]
     cases = [i for i in range(len(data.pids)) if any(data.has_pred(m, i) for m in methods)]
     if not cases:
         sys.exit("No predictions found (method_io.DEFAULT_PRED_DIRS, or $PREDICTIONS_ROOT; run predict_v2.py first).")
     method = args.method if args.method in methods else methods[0]
     print(f"{len(cases)} patients with predictions (test cases {cases}); methods {methods}")
-    viewer = Viewer(data, metrics, methods, list(ORGANS), method, args.organ,
-                    args.case, args.full, args.crop_mm, cases)  # noqa: F841
+    viewer = Viewer(data, metrics, methods, list(ORGANS), method, args.organ,  # noqa: F841
+                    args.case, args.full, args.crop_mm, cases)
     plt.show(block=True)

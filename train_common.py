@@ -1,16 +1,15 @@
 """
-Optimiser, schedule and validation shared by the U-Net training scripts
-(train_UNet.py, train_ensemble_UNet.py, train_conditioned_ensemble.py), set up
-as in DrDryg/lundprobe-uncertainty (src/lpu/training/loop.py, configs/base.toml):
+Optimiser, schedule and validation shared by train_UNet.py,
+train_conditioned_ensemble.py and train_FlowSSN.py, set up as in
+DrDryg/lundprobe-uncertainty (src/lpu/training/loop.py, configs/base.toml):
 
     optimiser   AdamW, lr 1e-3, weight decay 1e-5
     schedule    cosine annealing of the lr over all epochs (200), no plateau steps
     validation  every epoch: whole validation volumes, one deterministic pass,
                 scored by the BCE between the predicted probability and the
-                annotators' mean (a proper score; MSE and Dice are logged too).
-                DrDryg validates every 5 epochs and selects on the MSE.
-    selection   best_model = lowest validation BCE
-    stopping    after 50 epochs without improvement (his 10 validations x 5 epochs)
+                annotators' mean (a proper score; MSE and Dice are logged too)
+    selection   best_model = lowest validation loss
+    stopping    after 50 epochs without improvement
 
 The validation set has one item per patient with all its annotators
 (dataloader_crop.get_val_patient_loader), so the target is the rater mean,
@@ -36,7 +35,7 @@ def build_seg_net(arch, in_channels, out_channels, channels, dropout, norm="inst
 
     unet       MONAI UNet. Upsamples with kernel 3 / stride 2 transposed convs
                (checkerboard); with num_res_units > 0 it ends in norm + ReLU on
-               the output channels, which caps the prostate interior at P ~0.9.
+               the output channels, which caps the output probability.
     basicunet  MONAI BasicUNet: max pooling down, kernel 2 / stride 2 transposed
                convs up, two convs per level, a 1x1 conv at the end. `channels`
                are its five levels; the top decoder level gets channels[0]
@@ -68,52 +67,30 @@ def is_val_epoch(epoch, epochs, val_every=VAL_EVERY):
     return epoch % val_every == 0 or epoch == epochs
 
 
-def val_organs(organ):
-    """Organs scored at validation: the network's own, or both for multiclass."""
-    return ["prostate", "urethra"] if organ == "multiclass" else [organ]
-
-
-def organ_probs(softmax, organ):
-    """(B, C, ...) softmax -> {organ: (B, 1, ...) probability}. Multiclass:
-    class 1 = prostate without the urethra, 3 = urethra, so the whole prostate
-    is P(1) + P(3)."""
-    if organ == "multiclass":
-        return {"prostate": softmax[:, 1:2] + softmax[:, 3:4], "urethra": softmax[:, 3:4]}
-    return {organ: softmax[:, 1:2]}
-
-
 @torch.no_grad()
 def validate_patients(predict_softmax, val_loader, organ, device):
-    """Whole-volume validation against the rater mean.
+    """Whole-volume validation of one organ's network against the rater mean.
 
-    predict_softmax(images) -> (B, C, H, W, D) softmax of one deterministic pass.
-    Returns, as means over patients and organs of the whole-volume voxel mean,
+    predict_softmax(images) -> (B, 2, H, W, D) softmax of one deterministic pass.
+    Returns, as means over patients of the whole-volume voxel mean,
     {"bce": -[t log p + (1 - t) log(1 - p)], "mse": (p - t)^2,
-    "dice_loss": 1 - soft Dice of p vs t (per patient)}, plus
-    "dice_<organ>": Dice of p >= 0.5 vs t >= 0.5 (pooled over patients), "n"."""
-    organs = val_organs(organ)
-    sq_err, bce = {o: [] for o in organs}, {o: [] for o in organs}
-    dice_loss = {o: [] for o in organs}
-    inter, denom, n = dict.fromkeys(organs, 0.0), dict.fromkeys(organs, 0.0), 0
+    "dice_loss": 1 - soft Dice of p vs t}, plus "dice": Dice of p >= 0.5 vs
+    t >= 0.5 (pooled over patients) and "n"."""
+    sq_err, bce, dice_loss = [], [], []
+    inter, denom, n = 0.0, 0.0, 0
     for batch in val_loader:
         images = batch["image"].to(device, non_blocking=True)
-        probs = organ_probs(predict_softmax(images).float(), organ)
-        for o in organs:
-            t = batch[o].to(device).float().mean(dim=1)          # (B, 1, H, W, D) rater mean
-            p = probs[o]
-            sq_err[o] += ((p - t) ** 2).flatten(1).mean(1).tolist()
-            pc = p.clamp(1e-7, 1 - 1e-7)
-            bce[o] += (-(t * pc.log() + (1 - t) * (1 - pc).log())).flatten(1).mean(1).tolist()
-            # The training Dice term (train_UNet.soft_dice_loss) per patient.
-            pf, tf = p.flatten(1), t.flatten(1)
-            dice_loss[o] += (1 - (2 * (pf * tf).sum(1) + 1e-6)
-                             / (pf.sum(1) + tf.sum(1) + 1e-6)).tolist()
-            pb, tb = p >= 0.5, t >= 0.5
-            inter[o] += (pb & tb).sum().item()
-            denom[o] += pb.sum().item() + tb.sum().item()
+        p = predict_softmax(images).float()[:, 1:2]
+        t = batch[organ].to(device).float().mean(dim=1)          # (B, 1, H, W, D) rater mean
+        sq_err += ((p - t) ** 2).flatten(1).mean(1).tolist()
+        pc = p.clamp(1e-7, 1 - 1e-7)
+        bce += (-(t * pc.log() + (1 - t) * (1 - pc).log())).flatten(1).mean(1).tolist()
+        pf, tf = p.flatten(1), t.flatten(1)
+        dice_loss += (1 - (2 * (pf * tf).sum(1) + 1e-6) / (pf.sum(1) + tf.sum(1) + 1e-6)).tolist()
+        pb, tb = p >= 0.5, t >= 0.5
+        inter += (pb & tb).sum().item()
+        denom += pb.sum().item() + tb.sum().item()
         n += images.shape[0]
-    mean = lambda d: sum(sum(v) / len(v) for v in d.values()) / len(organs)
-    out = {"bce": mean(bce), "mse": mean(sq_err), "dice_loss": mean(dice_loss), "n": n}
-    for o in organs:
-        out[f"dice_{o}"] = 2 * inter[o] / denom[o] if denom[o] > 0 else float("nan")
-    return out
+    mean = lambda v: sum(v) / len(v)
+    return {"bce": mean(bce), "mse": mean(sq_err), "dice_loss": mean(dice_loss),
+            "dice": 2 * inter / denom if denom > 0 else float("nan"), "n": n}
