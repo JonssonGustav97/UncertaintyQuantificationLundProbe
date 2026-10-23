@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds scripts/apptainer/lundprobe_arm.def into $SIF. Submitted by
+# Builds apptainer/lundprobe_arm.def into $SIF. Submitted by
 # submit_all.sh on the GPU partition, so the image is ARM (aarch64) like the GPU
 # nodes it runs on.
 : "${PROJ_DIR:?submit with submit_all.sh, which sets the paths}"
@@ -10,7 +10,7 @@ export APPTAINER_CACHEDIR=$PROJ_DIR/.apptainer_cache
 export APPTAINER_TMPDIR=$PROJ_DIR/.apptainer_tmp
 mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"
 
-apptainer build --force "$SIF" "$REPO/scripts/apptainer/lundprobe_arm.def"
+apptainer build --force "$SIF" "$REPO/apptainer/lundprobe_arm.def"
 
 # The GPU and the packages inside the new image.
 apptainer exec --nv "$SIF" python -c \

@@ -10,7 +10,7 @@ export PROJ_DIR=/nobackup/proj/disk/naiss2025-5-504/personal/gustav
 # (GPU accounts may be the project ID with "-gpu" appended).
 export ACCOUNT=naiss2025-5-504
 
-export REPO=$PROJ_DIR/PythonProject                 # this repository (needs scripts/)
+export REPO=$PROJ_DIR/UncertaintyQuantificationLundProbe   # this repository (git clone)
 export LUNDPROBE_ROOT=$PROJ_DIR/lund-probe          # raw dataset: basePart/, extendedPart/
 export LUNDPROBE_CACHE=$PROJ_DIR/monai_cache        # preprocessed-volume cache (~60 GB)
 export SIF=$PROJ_DIR/lundprobe_arm.sif              # the container (build_container.sh)

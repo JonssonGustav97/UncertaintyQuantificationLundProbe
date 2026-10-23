@@ -1,0 +1,42 @@
+# credentials
+comet_settings.py
+
+# data, models and outputs
+*.nii
+*.nii.gz
+*.nrrd
+*.pth
+*.pt
+*.npz
+*.npy
+*.sif
+*.zip
+*.png
+*.pdf
+*.eps
+checkpoints/
+models/
+models_old/
+predictions/
+predictionsV2/
+predictionsV2_old/
+figures/
+experiments/
+treatment_plans_aligned/
+probunet3d_results_val/
+probunet3d_results_test/
+eval_5patients*/
+eval_results*/
+*_results/
+*_metrics/
+.cometml-runs/
+# evaluation outputs; only the scripts in results_arrhenius/ are versioned
+results_arrhenius/**
+!results_arrhenius/*.py
+!results_arrhenius/*.sh
+
+# python and IDE
+__pycache__/
+*.pyc
+.idea/
+.vscode/

@@ -24,7 +24,7 @@ DICE_WEIGHTS=(0 0.25 0.5 0.75 1.0)
 # The host environment (LUNDPROBE_ROOT, LUNDPROBE_CACHE, ...) is passed in.
 in_sif() { apptainer exec --nv --bind "$PROJ_DIR" "$SIF" "$@"; }
 
-cd "$REPO/scripts"      # the multirun scripts start their trainers by relative path
+cd "$REPO"      # the multirun scripts start their trainers by relative path
 case $FAMILY in
   unet)
     DROPOUTS=(0.0 0.1)
