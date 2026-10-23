@@ -1,12 +1,11 @@
 """
 Continuous Flow-SSN (Ribeiro et al., ICCV 2025) as implemented in DrDryg's
-lundprobe-uncertainty, trained on this repository's data pipeline.
+lundprobe-uncertainty (flowssn.py), trained on this repository's data pipeline.
 
-Model, loss and training settings come unchanged from his configs, loaded with
-his own code (lpu.utils.config.load_config: configs/base.toml merged with the
-Flow-SSN config): the base and flow networks, the soft two-class objective,
-AdamW over the model's parameter groups with a cosine schedule, bf16 autocast,
-batch size, epochs, validation interval and patience. What is this repo's:
+Model, loss and training settings are his (configs/flowssn_<organ>.toml): the
+base and flow networks, the soft two-class objective, AdamW over the model's
+parameter groups with a cosine schedule, bf16 autocast, batch size, validation
+interval and patience. What is this repo's:
   - data: dataloader_crop (one annotator's mask per sample, as voxel fractions,
     T2 / median body intensity, 1 x 1 x 2.5 mm, central 256 x 256 x 64), the
     same volumes the other methods here train on;
@@ -16,57 +15,33 @@ batch size, epochs, validation interval and patience. What is this repo's:
   - checkpoints / metrics as train_UNet.py, so predict_v2.py --methods flowssn
     and evaluate_all.py work on the result.
 
-Needs his repository: $LPU_SRC, or lundprobe-uncertainty/ next to this
-repository or inside its parent folder.
-
-Run from scripts/:  python train_FlowSSN.py --organ prostate
-                    python train_FlowSSN.py --organ urethra
+Run from scripts/:  python train_FlowSSN.py --organ prostate --epochs 200
+                    python train_FlowSSN.py --organ urethra --epochs 200
 """
-import os
-import sys
-
-SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_DIR = os.path.dirname(SCRIPTS_DIR)
-sys.path.insert(0, REPO_DIR)
-
 import argparse
 import json
+import os
+import tomllib
+
 import torch
-from tqdm import tqdm
 from comet_ml import Experiment
+from tqdm import tqdm
 
 import dataloader_crop
-from train_common import make_optimizer, is_val_epoch, validate_patients
+from flowssn import build_flowssn, build_flowssn_loss
+from train_common import is_val_epoch, make_optimizer, validate_patients
 from train_UNet import append_metrics_row
 
-# Flow-SSN config per organ. His repository has the prostate one; the urethra
-# one (identical apart from the structure) lives in this repository.
-FLOWSSN_CONFIGS = {
-    "prostate": "prostate_t2_1mm_flowssn.toml",          # resolved in his configs/
-    "urethra":  os.path.join(SCRIPTS_DIR, "jobs_template", "flowssn", "urethra_t2_1mm_flowssn.toml"),
-}
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+FLOWSSN_CONFIGS = {o: os.path.join(SCRIPTS_DIR, "configs", f"flowssn_{o}.toml")
+                   for o in ("prostate", "urethra")}
 
 
-def import_lpu():
-    """Put DrDryg's src/ on sys.path ($LPU_SRC, else lundprobe-uncertainty/ next
-    to or inside this repository's folder) and return it."""
-    candidates = [os.environ.get("LPU_SRC"),
-                  os.path.join(os.path.dirname(REPO_DIR), "lundprobe-uncertainty", "src"),
-                  os.path.join(REPO_DIR, "lundprobe-uncertainty", "src")]
-    for c in candidates:
-        if c and os.path.isdir(os.path.join(c, "lpu")):
-            if c not in sys.path:
-                sys.path.insert(0, c)
-            return c
-    raise FileNotFoundError("DrDryg's lundprobe-uncertainty/src not found; set LPU_SRC. Tried: "
-                            + ", ".join(c for c in candidates if c))
-
-
-def build_flowssn(model_cfg):
-    """The Flow-SSN network from his (resolved) model config."""
-    import_lpu()
-    from lpu.models import build_model
-    return build_model(model_cfg)
+def load_config(path):
+    with open(path, "rb") as f:
+        cfg = tomllib.load(f)
+    cfg["run"]["config_file"] = os.path.relpath(path, SCRIPTS_DIR)
+    return cfg
 
 
 if __name__ == "__main__":
@@ -94,10 +69,6 @@ if __name__ == "__main__":
             os.environ.setdefault(key, value)
     except ImportError:
         print("No comet_settings.py; using COMET_* from the environment.")
-
-    print("lpu:", import_lpu())
-    from lpu.utils.config import load_config
-    from lpu.losses import build_loss
 
     cfg = load_config(args.config or FLOWSSN_CONFIGS[args.organ])
     if cfg["data"]["structure"] != args.organ:
@@ -151,7 +122,7 @@ if __name__ == "__main__":
     print("AMP:", "bf16" if use_amp else "off (float32)")
 
     model = build_flowssn(cfg["model"]).to(device)
-    loss_fn = build_loss(cfg["loss"])
+    loss_fn = build_flowssn_loss(cfg["loss"])
     optimizer, scheduler = make_optimizer(model.optimizer_groups(tcfg["lr"]), tcfg["lr"],
                                           tcfg["weight_decay"], tcfg["epochs"])
     print(f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M")

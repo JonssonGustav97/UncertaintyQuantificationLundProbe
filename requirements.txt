@@ -13,5 +13,3 @@ openpyxl==3.1.5
 tqdm==4.67.3
 tensorboard==2.20.0
 comet_ml==3.57.4
-# Flow-SSN (train_FlowSSN.py, predict_v2.py --methods flowssn) also needs
-# DrDryg/lundprobe-uncertainty on the path ($LPU_SRC), see train_FlowSSN.py.

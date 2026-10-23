@@ -139,9 +139,8 @@ def load_latent_model(method, path, device):
 
 
 def load_flowssn(path, device):
-    """Flow-SSN from train_FlowSSN.py, built from the config stored in the
-    checkpoint (needs DrDryg's lundprobe-uncertainty/src, see there)."""
-    from train_FlowSSN import build_flowssn
+    """Flow-SSN from train_FlowSSN.py, built from the config stored in the checkpoint."""
+    from flowssn import build_flowssn
     ckpt = load_state(path, device)
     model = build_flowssn(ckpt["flowssn_config"]["model"]).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
