@@ -30,10 +30,10 @@ eval_results*/
 *_results/
 *_metrics/
 .cometml-runs/
-# evaluation outputs; only the scripts in results_arrhenius/ are versioned
-results_arrhenius/**
-!results_arrhenius/*.py
-!results_arrhenius/*.sh
+# results, containers and cluster job scripts are kept locally only
+results_arrhenius/
+apptainer/
+jobs_template/
 
 # python and IDE
 __pycache__/
