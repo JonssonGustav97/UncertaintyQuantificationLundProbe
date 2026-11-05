@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal, kl
 
-from probabilisticUNet import ConvBlock3D, segm_probs
+from uq.networks.probabilisticUNet import ConvBlock3D, segm_probs
 
 
 # -----------------------
@@ -91,7 +91,7 @@ class PHiSegLatentNet(nn.Module):
     """
     Prior / posterior of the original PHiSeg. Latent level l lives at
     resolution level l + (R - L), so the L latent levels occupy the L
-    COARSEST resolution levels; the R - L finest levels only feed the encoder.
+    coarsest resolution levels; the R - L finest levels only feed the encoder.
     Level l is conditioned on z_{l+1} through a learned upsampling (ZUpsample).
     """
     def __init__(self, in_ch, num_filters, latent_levels, zdim, no_convs=3):
@@ -138,7 +138,7 @@ class PHiSegLikelihood(nn.Module):
     """
     Decoder of the original PHiSeg. Each z_l goes through two convs and is
     then upsampled (R - L) times (trilinear x2 + one conv each), which brings
-    latent level l to resolution level l — the finest one to full resolution.
+    latent level l to resolution level l, the finest one to full resolution.
     An upward path then combines the levels, and every level produces logits,
     which are returned upsampled (nearest) to full resolution. The caller sums
     them coarse-to-fine (the "residual" outputs of the original).
@@ -222,8 +222,8 @@ class PHiSeg3D(nn.Module):
 
     def forward(self, patch, segm=None, training=True):
         """
-        training=True  — posterior (needs segm) + prior along the posterior's samples
-        training=False — prior encoder features only (inference)
+        training=True: posterior (needs segm) + prior along the posterior's samples
+        training=False: prior encoder features only (inference)
         """
         self.out_size = patch.shape[2:]
         self.prior_feats = self.prior.encode(patch)
@@ -246,7 +246,7 @@ class PHiSeg3D(nn.Module):
         return accum
 
     # --------------------------------------------------
-    # Sampling — inference
+    # Sampling (inference)
     # --------------------------------------------------
 
     def sample(self, use_mean=False):
@@ -265,7 +265,7 @@ class PHiSeg3D(nn.Module):
         return self.decode(zs)[0]
 
     # --------------------------------------------------
-    # ELBO — training objective
+    # ELBO (training objective)
     # --------------------------------------------------
 
     def elbo(self, segm):

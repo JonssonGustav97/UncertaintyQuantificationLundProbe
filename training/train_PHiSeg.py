@@ -6,8 +6,8 @@ annotators, as the original PHiSeg selects its model) and best_model.pth
 (lowest validation loss). Early stopping follows --select; the LR schedule
 follows the validation loss.
 
-Run from scripts/ (multirun_phiseg.py runs the configurations used):
-    python train_PHiSeg.py --organ prostate --zdim 6 --beta 2 --kl_level_base 4
+Run from the repository root (multirun_phiseg.py runs the configurations used):
+    python -m training.train_PHiSeg --organ prostate --zdim 6 --beta 2 --kl_level_base 4
 """
 import argparse
 import json
@@ -20,11 +20,11 @@ from comet_ml import ExistingExperiment, Experiment
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
-import dataloader_crop
-from organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_class_index, to_soft_target
-from phiseg3D import PHiSeg3D
-from train_ProbabilisticUNet import DiceStats
-from train_UNet import append_metrics_row
+from uq import dataloader_crop
+from uq.organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_class_index, to_soft_target
+from uq.networks.phiseg3D import PHiSeg3D
+from training.train_ProbabilisticUNet import DiceStats
+from training.train_UNet import append_metrics_row
 
 
 def mean_pairwise_dice(masks, eps=1e-6):
@@ -39,8 +39,7 @@ def mean_pairwise_dice(masks, eps=1e-6):
 
 def ged_iou(samples, observers, eps=1e-6):
     """D^2_GED between binary masks (S, ...) and (N, ...) with d = 1 - IoU and
-    self-pairs left out of the within-set terms - the estimator of
-    evaluate_all.generalized_energy_distance (two empty masks: distance 0)."""
+    self-pairs left out of the within-set terms (two empty masks: distance 0)."""
     def dist(x, y):
         inter = x @ y.T
         union = x.sum(1)[:, None] + y.sum(1)[None, :] - inter
@@ -59,7 +58,7 @@ def ged_iou(samples, observers, eps=1e-6):
 @torch.no_grad()
 def validate_ged(model, loader, organ, n_samples, device, use_amp):
     """Mean GED over the validation patients: n_samples prior samples against
-    every annotator of the patient, both binarised at 0.5 (as evaluate_all).
+    every annotator of the patient, both binarised at 0.5.
     This is the selection criterion of the original PHiSeg
     (baumgach/PHiSeg-code: model_best_ged, the checkpoint its test script loads)."""
     model.eval()
@@ -98,7 +97,7 @@ if __name__ == "__main__":
                              "7 resolution levels) the two finest levels have no latents.")
     parser.add_argument("--no_deep_sup", action="store_true",
                         help="Only supervise the full-resolution output.")
-    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--patience", type=int, default=30)
     parser.add_argument("--run_id", type=str, default=None)
@@ -118,7 +117,7 @@ if __name__ == "__main__":
                              "All other arguments except --root_dir and --cache_dir are "
                              "taken from the checkpoint.")
     parser.add_argument("--root_dir", type=str,
-                        default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
+                        default=os.environ.get("LUNDPROBE_ROOT", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "lund-probe")),
                         help="Dataset folder containing basePart/ and extendedPart/. "
                              "Defaults to $LUNDPROBE_ROOT, else the local Windows path.")
     parser.add_argument("--cache_dir", type=str, default=None,
@@ -204,6 +203,7 @@ if __name__ == "__main__":
             api_key=os.getenv("COMET_API_KEY"),
             project_name=os.getenv("COMET_PROJECT_NAME"),
             workspace=os.getenv("COMET_WORKSPACE"),
+            disabled=not os.getenv("COMET_API_KEY"),   # no key: train without logging
         )
     print("COMET:", experiment.url)
 

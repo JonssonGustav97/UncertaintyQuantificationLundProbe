@@ -1,6 +1,5 @@
-# Continuous Flow-SSN, prostate: the settings of DrDryg/lundprobe-uncertainty's
-# prostate_t2_1mm_flowssn.toml merged with its base.toml (as train_FlowSSN.py used them).
-# Trained with: python train_FlowSSN.py --organ prostate --epochs 200
+# Flow-SSN settings, prostate.
+# Trained with: python -m training.train_FlowSSN --organ prostate --epochs 200
 
 [data]
 structure = "prostate"

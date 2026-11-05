@@ -9,8 +9,8 @@ Inference (predict_all_raters): predict every annotator by switching its channel
 on and treat the nine maps as the nine samples; their mean is the predicted
 agreement, their spread the predicted observer variability.
 
-Run from scripts/ (multirun_condunet.py runs the configurations used):
-    python train_conditioned_ensemble.py --organ prostate --arch basicunet
+Run from the repository root (multirun_condunet.py runs the configurations used):
+    python -m training.train_conditioned_ensemble --organ prostate --arch basicunet
 """
 import argparse
 import json
@@ -23,10 +23,10 @@ from monai.data import DataLoader
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
-import dataloader_crop
-from organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_soft_target
-from train_UNet import append_metrics_row, forward_padded, soft_dice_loss
-from train_common import (ARCHS, EPOCHS, LR, SELECT_ON, VAL_EVERY, VAL_PATIENCE, WEIGHT_DECAY,
+from uq import dataloader_crop
+from uq.organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_soft_target
+from training.train_UNet import append_metrics_row, forward_padded, soft_dice_loss
+from uq.train_common import (ARCHS, EPOCHS, LR, SELECT_ON, VAL_EVERY, VAL_PATIENCE, WEIGHT_DECAY,
                           build_seg_net, is_val_epoch, make_optimizer, validate_patients)
 
 # One input channel per annotator, in this order (fixed: checkpoints depend on it).
@@ -108,7 +108,7 @@ if __name__ == "__main__":
     parser.add_argument("--run_id",        type=str,   default=None)
     parser.add_argument("--metrics_dir",   type=str,   default=None)
     parser.add_argument("--root_dir",      type=str,
-                        default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
+                        default=os.environ.get("LUNDPROBE_ROOT", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "lund-probe")),
                         help="Folder with basePart/. Defaults to $LUNDPROBE_ROOT.")
     parser.add_argument("--num_workers",   type=int,   default=8)
     parser.add_argument("--dice_weight",   type=float, default=0.0,
@@ -160,6 +160,7 @@ if __name__ == "__main__":
         api_key=os.getenv("COMET_API_KEY"),
         project_name=os.getenv("COMET_PROJECT_NAME"),
         workspace=os.getenv("COMET_WORKSPACE"),
+        disabled=not os.getenv("COMET_API_KEY"),   # no key: train without logging
     )
     print("COMET:", experiment.url)
     experiment.set_name(args.run_id or exp_name)

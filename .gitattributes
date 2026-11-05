@@ -1,2 +1,0 @@
-# Shell scripts run on Arrhenius (Linux): always LF, also when checked out on Windows
-*.sh text eol=lf

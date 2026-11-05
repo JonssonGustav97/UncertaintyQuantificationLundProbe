@@ -3,8 +3,8 @@ Probabilistic U-Net (probabilisticUNet.ProbabilisticUnet3D) for one organ,
 trained on dataloader_crop with soft targets. Model selection, the LR schedule
 and early stopping follow the validation loss (the ELBO at the full beta).
 
-Run from scripts/ (multirun.py runs the configuration used):
-    python train_ProbabilisticUNet.py --organ prostate --lr 1e-4 --beta 1 --latent 8
+Run from the repository root (multirun_probunet.py runs the configuration used):
+    python -m training.train_ProbabilisticUNet --organ prostate --lr 1e-4 --beta 1 --latent 8
 """
 import argparse
 import json
@@ -17,10 +17,10 @@ from comet_ml import ExistingExperiment, Experiment
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
-import dataloader_crop
-from organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_class_index, to_soft_target
-from probabilisticUNet import ProbabilisticUnet3D
-from train_UNet import append_metrics_row
+from uq import dataloader_crop
+from uq.organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_class_index, to_soft_target
+from uq.networks.probabilisticUNet import ProbabilisticUnet3D
+from training.train_UNet import append_metrics_row
 
 
 class DiceStats:
@@ -48,7 +48,7 @@ if __name__ == "__main__":
     parser.add_argument("--convs_fcomb", type=int, default=12)
     parser.add_argument("--channels", type=str, default="16,32,64,128,256",
                         help="Filters per level.")
-    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--patience", type=int, default=30)
     parser.add_argument("--run_id", type=str, default=None)
@@ -69,7 +69,7 @@ if __name__ == "__main__":
                              "All other arguments except --root_dir are taken from the "
                              "checkpoint and the run continues in the same folder.")
     parser.add_argument("--root_dir", type=str,
-                        default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
+                        default=os.environ.get("LUNDPROBE_ROOT", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "lund-probe")),
                         help="Folder with basePart/. Defaults to $LUNDPROBE_ROOT. The cache "
                              "folder follows $LUNDPROBE_CACHE.")
 
@@ -133,6 +133,7 @@ if __name__ == "__main__":
             api_key=os.getenv("COMET_API_KEY"),
             project_name=os.getenv("COMET_PROJECT_NAME"),
             workspace=os.getenv("COMET_WORKSPACE"),
+            disabled=not os.getenv("COMET_API_KEY"),   # no key: train without logging
         )
     print("COMET:", experiment.url)
 

@@ -1,22 +1,15 @@
 """
-Continuous Flow-SSN (Ribeiro et al., ICCV 2025) as implemented in DrDryg's
-lundprobe-uncertainty (flowssn.py), trained on this repository's data pipeline.
+Flow-SSN (Ribeiro et al., ICCV 2025; uq/networks/flowssn.py) for one organ.
 
-Model, loss and training settings are his (configs/flowssn_<organ>.toml): the
-base and flow networks, the soft two-class objective, AdamW over the model's
-parameter groups with a cosine schedule, bf16 autocast, batch size, validation
-interval and patience. What is this repo's:
-  - data: dataloader_crop (one annotator's mask per sample, as voxel fractions,
-    T2 / median body intensity, 1 x 1 x 2.5 mm, central 256 x 256 x 64), the
-    same volumes the other methods here train on;
-  - validation: train_common.validate_patients on the deterministic sample
-    (u = mu(x), his "plain" validation) against the rater mean, BCE as the
-    selection metric (his select_on = "bce");
-  - checkpoints / metrics as train_UNet.py, so predict_v2.py --methods flowssn
-    and evaluate_all.py work on the result.
+Model, loss and optimiser settings are in configs/flowssn_<organ>.toml. Data,
+validation and checkpoints are as for the other methods: dataloader_crop with soft
+targets, validation of the deterministic sample (u = mu(x)) against the rater mean
+with BCE as the selection metric (train_common.validate_patients), and checkpoints
+that predict_v2.py --methods flowssn reads.
 
-Run from scripts/:  python train_FlowSSN.py --organ prostate --epochs 200
-                    python train_FlowSSN.py --organ urethra --epochs 200
+Run from the repository root:
+    python -m training.train_FlowSSN --organ prostate --epochs 200
+    python -m training.train_FlowSSN --organ urethra --epochs 200
 """
 import argparse
 import json
@@ -27,20 +20,20 @@ import torch
 from comet_ml import Experiment
 from tqdm import tqdm
 
-import dataloader_crop
-from flowssn import build_flowssn, build_flowssn_loss
-from train_common import is_val_epoch, make_optimizer, validate_patients
-from train_UNet import append_metrics_row
+from uq import dataloader_crop
+from uq.networks.flowssn import build_flowssn, build_flowssn_loss
+from uq.train_common import is_val_epoch, make_optimizer, validate_patients
+from training.train_UNet import append_metrics_row
 
-SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-FLOWSSN_CONFIGS = {o: os.path.join(SCRIPTS_DIR, "configs", f"flowssn_{o}.toml")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FLOWSSN_CONFIGS = {o: os.path.join(REPO_ROOT, "configs", f"flowssn_{o}.toml")
                    for o in ("prostate", "urethra")}
 
 
 def load_config(path):
     with open(path, "rb") as f:
         cfg = tomllib.load(f)
-    cfg["run"]["config_file"] = os.path.relpath(path, SCRIPTS_DIR)
+    cfg["run"]["config_file"] = os.path.relpath(path, REPO_ROOT)
     return cfg
 
 
@@ -50,12 +43,12 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=str, default=None,
                         help="Flow-SSN config (default: FLOWSSN_CONFIGS[organ]).")
     parser.add_argument("--root_dir", type=str,
-                        default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
+                        default=os.environ.get("LUNDPROBE_ROOT", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "lund-probe")),
                         help="Folder with basePart/ and extendedPart/. Defaults to $LUNDPROBE_ROOT.")
     parser.add_argument("--num_workers", type=int, default=8)
     parser.add_argument("--run_id", type=str, default=None)
     parser.add_argument("--metrics_dir", type=str, default=None)
-    parser.add_argument("--epochs", type=int, default=500,
+    parser.add_argument("--epochs", type=int, default=200,
                         help="Maximum epochs, replacing the config's (also the length of the cosine "
                              "lr schedule). Early stopping (the config's patience, in validations) "
                              "still applies. The run name gets _ep<N>.")
@@ -98,6 +91,7 @@ if __name__ == "__main__":
         api_key=os.getenv("COMET_API_KEY"),
         project_name=os.getenv("COMET_PROJECT_NAME"),
         workspace=os.getenv("COMET_WORKSPACE"),
+        disabled=not os.getenv("COMET_API_KEY"),   # no key: train without logging
     )
     print("COMET:", experiment.url)
     experiment.set_name(args.run_id or exp_name)
@@ -128,7 +122,7 @@ if __name__ == "__main__":
     print(f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M")
 
     def predict_softmax(images):
-        """[1 - p, p] of the deterministic sample u = mu(x) (his "plain" validation).
+        """[1 - p, p] of the deterministic sample u = mu(x).
         The transported field itself is the probability (channels sum to 1); the
         model's to_probs would binarise it for two classes (see predict_v2.py)."""
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
@@ -179,7 +173,7 @@ if __name__ == "__main__":
             with torch.no_grad():
                 val = validate_patients(predict_softmax, tqdm(val_loader, desc=f"Epoch {epoch} [Val]"),
                                         args.organ, device)
-            val_loss = val["bce"]                                   # his select_on = "bce"
+            val_loss = val["bce"]
             experiment.log_metrics({"train_loss": train_loss, "val_bce": val["bce"], "val_mse": val["mse"],
                                     "val_loss": val_loss, "learning_rate": lr_now, "dice": val["dice"]},
                                    step=epoch)

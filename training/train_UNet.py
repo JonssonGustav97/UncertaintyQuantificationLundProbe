@@ -3,8 +3,8 @@ U-Net for one organ (the baseline, MC-Dropout and TTA network), trained on
 dataloader_crop with soft targets. Optimiser, schedule, validation and stopping
 as in train_common.py.
 
-Run from scripts/ (multirun_unet.py runs the configurations used):
-    python train_UNet.py --organ prostate --arch basicunet --channels 16,64,128,256,512
+Run from the repository root (multirun_unet.py runs the configurations used):
+    python -m training.train_UNet --organ prostate --arch basicunet --channels 16,64,128,256,512
 """
 import argparse
 import csv
@@ -16,9 +16,9 @@ import torch.nn.functional as F
 from comet_ml import Experiment
 from tqdm import tqdm
 
-import dataloader_crop
-from organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_soft_target
-from train_common import (ARCHS, EPOCHS, LR, SELECT_ON, VAL_EVERY, VAL_PATIENCE, WEIGHT_DECAY,
+from uq import dataloader_crop
+from uq.organ_labels import NUM_CLASSES, ORGAN_CHOICES, exp_tag, to_soft_target
+from uq.train_common import (ARCHS, EPOCHS, LR, SELECT_ON, VAL_EVERY, VAL_PATIENCE, WEIGHT_DECAY,
                           build_seg_net, is_val_epoch, make_optimizer, validate_patients)
 
 
@@ -82,7 +82,7 @@ if __name__ == "__main__":
     parser.add_argument("--run_id",        type=str,   default=None)
     parser.add_argument("--metrics_dir",   type=str,   default=None)
     parser.add_argument("--root_dir",      type=str,
-                        default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"),
+                        default=os.environ.get("LUNDPROBE_ROOT", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "lund-probe")),
                         help="Folder with basePart/ and extendedPart/. Defaults to $LUNDPROBE_ROOT. "
                              "The cache folder follows $LUNDPROBE_CACHE.")
     parser.add_argument("--num_workers",   type=int,   default=8)
@@ -129,6 +129,7 @@ if __name__ == "__main__":
         api_key=os.getenv("COMET_API_KEY"),
         project_name=os.getenv("COMET_PROJECT_NAME"),
         workspace=os.getenv("COMET_WORKSPACE"),
+        disabled=not os.getenv("COMET_API_KEY"),   # no key: train without logging
     )
     print("COMET:", experiment.url)
     experiment.set_name(args.run_id or exp_name)

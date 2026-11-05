@@ -52,7 +52,7 @@ class ConvBlock3D(nn.Module):
 
     GroupNorm instead of BatchNorm because ProbUNet trains at batch_size=1,
     where BatchNorm statistics are meaningless.
-    num_groups falls back gracefully for small channel counts.
+    num_groups is reduced for small channel counts.
     """
     def __init__(self, in_ch, out_ch, no_convs=2, padding=1):
         super().__init__()
@@ -188,8 +188,8 @@ def segm_probs(segm, num_classes):
     """Segmentation -> (B, num_classes, D, H, W) float class probabilities.
 
     (B, 1, ...) class indices become one-hot; a (B, num_classes, ...) float
-    tensor is taken as it is — soft targets, e.g. organ_labels.to_soft_target
-    with the voxel fraction inside the contour. Used for the posterior input and
+    tensor is taken as it is (soft targets, e.g. organ_labels.to_soft_target
+    with the voxel fraction inside the contour). Used for the posterior input and
     as the cross-entropy target (F.cross_entropy accepts probabilities)."""
     if segm.is_floating_point() and segm.shape[1] == num_classes:
         return segm.float()
@@ -243,8 +243,8 @@ class Fcomb3D(nn.Module):
     Combines U-Net feature map with latent sample z via concatenation,
     then 1x1x1 convolutions produce final logits.
 
-    Orthogonal initialisation is applied explicitly here — NOT via self.apply()
-    which would overwrite with xavier from a parent module.
+    Orthogonal initialisation is applied here directly, not via self.apply(),
+    which a parent module would overwrite with xavier.
     """
     def __init__(self, num_filters, latent_dim, num_classes, no_convs_fcomb):
         super().__init__()
@@ -263,7 +263,7 @@ class Fcomb3D(nn.Module):
         self.layers = nn.Sequential(*layers)
         self.last_layer = nn.Conv3d(feat_ch, num_classes, kernel_size=1)
 
-        # Explicit orthogonal init — not via self.apply() to avoid being overwritten
+        # Orthogonal init here, not via self.apply(), so a parent module does not overwrite it
         self.layers.apply(init_weights_orthogonal)
         self.last_layer.apply(init_weights_orthogonal)
 
@@ -322,8 +322,8 @@ class ProbabilisticUnet3D(nn.Module):
 
     def forward(self, patch, segm=None, training=True):
         """
-        training=True  — build posterior (needs segm) + prior + UNet features
-        training=False — build only prior + UNet features (inference)
+        training=True: build posterior (needs segm) + prior + UNet features
+        training=False: build only prior + UNet features (inference)
         """
         if training:
             assert segm is not None, "segm required during training"
@@ -332,7 +332,7 @@ class ProbabilisticUnet3D(nn.Module):
         self.unet_features = self.unet(patch, apply_last_layer=False)
 
     # --------------------------------------------------
-    # Sampling — inference
+    # Sampling (inference)
     # --------------------------------------------------
 
     def sample(self):
@@ -361,7 +361,7 @@ class ProbabilisticUnet3D(nn.Module):
         return kl.kl_divergence(self.posterior_latent_space, self.prior_latent_space)
 
     # --------------------------------------------------
-    # ELBO — training objective
+    # ELBO (training objective)
     # --------------------------------------------------
 
     def elbo(self, segm, reconstruct_posterior_mean=False):

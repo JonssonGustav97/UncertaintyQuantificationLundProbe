@@ -1,7 +1,9 @@
 # credentials
 comet_settings.py
 
-# data, models and outputs
+# data, cache, models and outputs
+data/
+monai_cache/
 *.nii
 *.nii.gz
 *.nrrd
@@ -31,7 +33,7 @@ eval_results*/
 *_metrics/
 .cometml-runs/
 # results, containers and cluster job scripts are kept locally only
-results_arrhenius/
+results/
 apptainer/
 jobs_template/
 

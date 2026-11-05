@@ -1,13 +1,12 @@
 """Continuous Flow Stochastic Segmentation Network (Flow-SSN): model and training loss.
 
-From DrDryg/lundprobe-uncertainty (src/lpu/models/flow_ssn.py, src/lpu/losses/flow_ssn.py and
-strip_output_dropout from src/lpu/models/unet3d.py, commit f820101), included here with the
-author's permission. Method: F. De Sousa Ribeiro, O. Todd, C. Jones, A. Kori, R. Mehta,
-B. Glocker, "Flow Stochastic Segmentation Networks", ICCV 2025 (arXiv:2507.18838); reference
-implementation biomedia-mira/flow-ssn.
+Adapted from DrDryg/lundprobe-uncertainty with the author's permission. Method:
+F. De Sousa Ribeiro, O. Todd, C. Jones, A. Kori, R. Mehta, B. Glocker, "Flow Stochastic
+Segmentation Networks", ICCV 2025 (arXiv:2507.18838); reference implementation
+biomedia-mira/flow-ssn.
 
 build_flowssn / build_flowssn_loss build them from the [model] / [loss] sections of
-configs/flowssn_<organ>.toml. References to docs/ below point to his repository.
+configs/flowssn_<organ>.toml.
 """
 import math
 
@@ -16,29 +15,9 @@ import torch.nn.functional as F
 from monai.networks.blocks import Convolution
 from monai.networks.nets import UNet
 
-# Model notes from the original module:
-# 3D continuous Flow Stochastic Segmentation Network (Flow-SSN).
-#
-# Fabio De Sousa Ribeiro, Omar Todd, Charles Jones, Avinash Kori, Raghav Mehta, Ben Glocker,
-# "Flow Stochastic Segmentation Networks", ICCV 2025 (arXiv:2507.18838); reference implementation
-# `biomedia-mira/flow-ssn`, which recommends the *continuous* variant over the autoregressive one.
-# See docs/models.md.
-#
-# Where `prob_unet3d` and `phiseg3d` put a Gaussian in a latent space and decode it, Flow-SSN puts a
-# Gaussian directly on the *logit field* and then transports it with a flow. Two networks:
-#
-# - **base net** $f_\\lambda(x) \\to (\\mu, \\log\\sigma)$, a per-voxel Gaussian
-#   $p(u \\mid x) = \\mathcal{N}(\\mu(x), \\operatorname{diag}\\sigma^2(x))$ over $K$ channels. This
-#   carries nearly all the capacity: it is the "expressive prior" of the paper, and the reason
-#   sampling is cheap compared with a diffusion model.
-# - **flow net** $\\phi_\\theta(y_t, t)$, deliberately small, predicting the clean label from the
-#   linear interpolant $y_t = (1-t)u + t\\,y$. Its softmax is $\\mathbb{E}[y \\mid y_t]$, so the
-#   velocity field is $\\mathbb{E}[y \\mid y_t] - u$ and a sample is one ODE solve from $u$ at
-#   $t = 0$ to $t = 1$.
-#
-# Because the covariance is never materialised - only sampled through - the model is not restricted
-# to the low-rank pixel covariance of a Stochastic Segmentation Network (Monteiro et al. 2020); that
-# is the paper's central point.
+# Flow-SSN puts a per-voxel Gaussian on the logit field (the base net, which holds most of the
+# capacity) and transports samples of it with a small time-conditioned flow net; a sample is one
+# ODE solve from u at t = 0 to t = 1.
 
 SIGMA_FLOOR = 1e-5  # the reference clamps log sigma at log(1e-5)
 
@@ -59,11 +38,7 @@ def _groups(ch: int) -> int:
 
 
 class _FiLMResBlock(torch.nn.Module):
-    """ADM-style residual block, time-conditioned by FiLM: h <- norm(h) * (1 + scale) + shift.
-
-    This is why the flow net is not a MONAI `UNet`: the time has to modulate every block, and a
-    constant extra input channel would be far weaker conditioning for a model whose whole job is
-    to be a function of t."""
+    """Residual block, time-conditioned by FiLM: h <- norm(h) * (1 + scale) + shift."""
 
     def __init__(self, in_ch: int, out_ch: int, emb_ch: int, dropout: float):
         super().__init__()
@@ -90,9 +65,7 @@ class _FiLMResBlock(torch.nn.Module):
 class _FlowNet(torch.nn.Module):
     """The small time-conditioned U-Net phi(y_t, t[, x]) -> K logits.
 
-    `channels` is short on purpose: the reference's LIDC flow net is 16 channels with
-    channel_mult (1, 1, 1) against a 32-channel base net with (1, 2, 4, 8), i.e. the capacity sits
-    in the prior, not here."""
+    Small compared with the base net, as in the reference implementation."""
 
     def __init__(self, in_ch, channels, strides, emb_ch, dropout, out_ch, num_res_units=1):
         super().__init__()
@@ -143,8 +116,7 @@ class _FlowNet(torch.nn.Module):
 class FlowSSN3D(torch.nn.Module):
     """Continuous Flow-SSN. `num_classes` is 2 here: background and foreground, so the categorical
     likelihood of the paper becomes a soft two-class cross-entropy, which for a binary problem is
-    exactly BCE on the foreground channel - and keeps the rater's fractional coverage intact
-    instead of binarising it (docs/models.md)."""
+    BCE on the foreground channel and keeps the rater's fractional coverage."""
 
     def __init__(self, channels, strides, num_res_units, norm, dropout, dropout_output,
                  flow_channels, flow_res_units, time_channels, base_std, cond_flow, eval_T,
@@ -162,9 +134,7 @@ class FlowSSN3D(torch.nn.Module):
         if dropout and not dropout_output:
             strip_output_dropout(self.base)
         flow_in = self.K + (in_channels if cond_flow else 0)
-        # The flow net reuses the base net's strides, so it cannot have more levels than there are
-        # stride transitions; a shorter `strides` (as in the repo-wide minimal model test) simply
-        # gives it fewer levels rather than an index error.
+        # The flow net reuses the base net's strides, so it has at most len(strides) + 1 levels.
         flow_ch = list(flow_channels)[:len(strides) + 1]
         self.flow = _FlowNet(flow_in, flow_ch, strides[:len(flow_ch) - 1],
                              int(time_channels), dropout, self.K, flow_res_units)
@@ -185,8 +155,7 @@ class FlowSSN3D(torch.nn.Module):
     def solve(self, u, context=None, steps: int | None = None) -> torch.Tensor:
         """Euler integration of dy/dt = softmax(phi(y_t, t)) - u from y_0 = u to t = 1.
 
-        Explicit Euler rather than torchdiffeq (not in this environment, and the reference's LIDC
-        script uses `method="euler"` anyway). Returns the class scores at t = 1."""
+        Explicit Euler, as in the reference implementation. Returns the class scores at t = 1."""
         steps = self.eval_T if steps is None else steps
         y = u
         h = 1.0 / steps
@@ -230,7 +199,7 @@ class FlowSSN3D(torch.nn.Module):
         """Logits phi(y_t, t) for `mc_samples` draws, the two-channel soft target, and statistics.
 
         y is the rater's coverage fraction in [0, 1]; the two-class target is [1 - y, y]. Each
-        draw gets its own u and its own t ~ U(0, 1), exactly as in the reference."""
+        draw gets its own u and its own t ~ U(0, 1), as in the reference."""
         b = x.shape[0]
         d = self.base_dist(x)
         y2 = torch.cat([1 - y, y], dim=1).float()
@@ -262,35 +231,21 @@ def strip_output_dropout(net: UNet):
             m.adn.D = torch.nn.Identity()
 
 
-# Training loss notes from the original module:
-# Training objective of the continuous Flow-SSN (Ribeiro et al., ICCV 2025); see docs/losses.md.
-#
-# $$\max_{\lambda,\theta}\ \mathbb{E}_{u \sim p(u \mid x)}\Big[\int_0^1 \log p\big(y \mid y_t\big)\,dt\Big],
-#   \qquad y_t = (1-t)u + t\,y$$
-#
-# estimated with one $t \sim \mathcal{U}(0,1)$ per draw: the flow net has to predict the clean label
-# from the interpolant at a random time, and its softmax is therefore $\mathbb{E}[y \mid y_t]$, which
-# is what makes the inference ODE $dy_t = (\mathbb{E}[y \mid y_t] - u)\,dt$ valid.
+# Training objective: E_u[log p(y | y_t)] with y_t = (1 - t) u + t y and one t ~ U(0, 1) per draw.
 
 class FlowSSNLoss:
     r"""Soft two-class cross-entropy of $\phi(y_t, t)$ against the rater's coverage fraction,
     averaged over voxels and over the batch.
 
-    The reference scores a one-hot label with `OneHotCategorical.log_prob`. Our target is the
-    *fraction* of the voxel inside the rater's contour, so the one-hot becomes $[1-y,\,y]$ and the
-    log-likelihood becomes $\sum_k y_k \log \mathrm{softmax}(\eta)_k$ - the same quantity, equal to
-    BCE on the foreground channel for two classes, and it keeps the partial-volume information
-    that binarising would throw away.
+    The target is the fraction y of the voxel inside the rater's contour, so the one-hot label of
+    the reference becomes [1 - y, y]; for two classes this equals BCE on the foreground channel.
 
     `mc_samples` > 1 draws that many $(u, t)$ pairs and combines them as the reference does, with
     an importance-weighted bound $\log \frac1M \sum_m \exp \ell_m$ rather than a plain mean; it
     also reports the spread between draws, which is the reference's `std` diagnostic.
 
-    `dice_weight` adds a soft Dice term on the *predicted* foreground probability. Not in the
-    paper; off by default. It is available because every other sample-based method here needed it
-    to stop BCE-type objectives hedging into fuzzy samples (docs/losses.md), but note that here the
-    objective is scored on the interpolant rather than on a segmentation, so it is a less natural
-    fit and should be left at 0 unless samples come out visibly soft.
+    `dice_weight` adds a soft Dice term on the predicted foreground probability (not in the
+    paper; 0 by default).
     """
 
     needs_model = True

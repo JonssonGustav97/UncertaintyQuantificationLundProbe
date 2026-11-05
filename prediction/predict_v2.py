@@ -18,9 +18,9 @@ The test set is loaded with dataloader_crop (1 x 1 x 2.5 mm, central
 prostate_samples (the whole prostate, urethra included) and urethra_samples,
 each (N, H, W, D) probabilities (float16 by default, see --dtype), and patient_id.
 
-Run from scripts/ (results_arrhenius/run_pipeline.sh runs every method):
-    python predict_v2.py --methods probunet --models_dir models/probunet/models
-                         --out_dir results_arrhenius/probabilistic/predictions --n_samples 50
+Run from the repository root (README.md lists the command for every method):
+    python -m prediction.predict_v2 --methods probunet --models_dir models/probunet/models
+                         --out_dir results/probabilistic/predictions --n_samples 50
 """
 import argparse
 import json
@@ -28,20 +28,20 @@ import os
 import sys
 from datetime import datetime
 
-SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, SCRIPTS_DIR)
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_ROOT)
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-import dataloader_crop
-from method_io import DEV_PATIENTS, case_patient_id
-from phiseg3D import PHiSeg3D
-from probabilisticUNet import ProbabilisticUnet3D
-from train_common import build_seg_net
-from train_conditioned_ensemble import RATERS, predict_all_raters
+from uq import dataloader_crop
+from uq.method_io import DEV_PATIENTS, case_patient_id
+from uq.networks.phiseg3D import PHiSeg3D
+from uq.networks.probabilisticUNet import ProbabilisticUnet3D
+from uq.train_common import build_seg_net
+from training.train_conditioned_ensemble import RATERS, predict_all_raters
 
 METHODS = ["baseline", "mcd", "tta", "condunet", "probunet", "phiseg", "flowssn"]
 # The models/ subfolder of each method; TTA runs the deterministic baseline U-Net.
@@ -140,7 +140,7 @@ def load_latent_model(method, path, device):
 
 def load_flowssn(path, device):
     """Flow-SSN from train_FlowSSN.py, built from the config stored in the checkpoint."""
-    from flowssn import build_flowssn
+    from uq.networks.flowssn import build_flowssn
     ckpt = load_state(path, device)
     model = build_flowssn(ckpt["flowssn_config"]["model"]).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
@@ -234,7 +234,7 @@ if __name__ == "__main__":
                         help="Folder with <method>/<organ>/best_model.pth, e.g. models/probunet/models.")
     parser.add_argument("--out_dir", required=True)
     parser.add_argument("--root_dir",
-                        default=os.environ.get("LUNDPROBE_ROOT", r"F:\dataset\LundProbe\lund-probe"))
+                        default=os.environ.get("LUNDPROBE_ROOT", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "lund-probe")))
     parser.add_argument("--max_cases", type=int, default=None,
                         help="Only the first N test cases (for a quick check).")
     parser.add_argument("--patients", nargs="+", default=None,
@@ -297,7 +297,7 @@ if __name__ == "__main__":
             )
 
         manifest[method] = {
-            "checkpoints": [os.path.relpath(p, SCRIPTS_DIR) for p in sources],
+            "checkpoints": [os.path.relpath(p, REPO_ROOT) for p in sources],
             "n_samples": args.n_samples,
             **({"tta_transforms": tta_transforms(args.n_samples)} if method == "tta" else {}),
             **({"mcd_dropout_blocks": "BasicUNet: " + ", ".join(BASICUNET_MCD_BLOCKS)

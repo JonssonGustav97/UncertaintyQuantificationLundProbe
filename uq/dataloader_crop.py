@@ -14,7 +14,6 @@ Resampling is exact area averaging, and the masks keep their partial-volume
 fractions (fraction of the 1 mm voxel inside the contour) instead of being
 thresholded, for training targets and test annotations alike. Augmentation is
 in-plane (flip, rotation +-15 deg, scale +-10 %) with bilinear mask resampling.
-This follows DrDryg/lundprobe-uncertainty (docs/data.md).
 
 PersistentDataset caches the preprocessed volumes, keyed on the data dicts (the
 file paths) only, so every preprocessing has its own cache folder (crop_cache_dir).
@@ -44,9 +43,8 @@ from torch.utils.data import Dataset
 CROP_SIZE      = (256, 256, 64)    # output grid, voxels
 TARGET_SPACING = (1.0, 1.0, 2.5)   # output voxel size, mm
 
-# Every mask the data dicts hold (and the cache stores); the networks use
-# prostate and urethra.
-MASK_KEYS = ["prostate", "urethra", "rectum"]
+# Every mask the data dicts hold (and the cache stores).
+MASK_KEYS = ["prostate", "urethra"]
 
 
 def find_file_with_extensions(folder, basename, exts=(".nii", ".nii.gz")):
@@ -96,8 +94,7 @@ def build_dataset_dicts(
     def collect_samples(patient_list):
         data = []
         for patient in patient_list:
-            mr_folder      = os.path.join(root_dir, patient, "MR_StorT2")
-            observer_folder = os.path.join(mr_folder, "observerData")
+            mr_folder = os.path.join(root_dir, patient, "MR_StorT2")
 
             image_path = find_file_with_extensions(mr_folder, "image")
             if image_path is None:
@@ -122,29 +119,13 @@ def build_dataset_dicts(
                 continue
 
             if dataset_type == "extendedPart":
-                rectum_masks = []
-                if os.path.exists(observer_folder):
-                    rectum_masks = [
-                        f for f in os.listdir(observer_folder)
-                        if f.lower().startswith("mask_rectum_step2_obs")
-                    ]
-                    if len(rectum_masks) < min_annotations:
-                        print(f"[Skip] {patient} rectum < {min_annotations}")
-                        continue
-
                 data.append({
                     "image":    image_path,
                     "prostate": [os.path.join(mr_folder, f) for f in prostate_masks],
                     "urethra":  [os.path.join(mr_folder, f) for f in urethra_masks],
-                    "rectum":   [os.path.join(observer_folder, f) for f in rectum_masks],
                 })
 
             else:
-                rectum_path = find_file_with_extensions(mr_folder, "mask_Rectum")
-                if rectum_path is None:
-                    print(f"[Skip] No rectum mask for {patient}")
-                    continue
-
                 for prostate_mask in prostate_masks:
                     name = (prostate_mask.lower()
                             .replace("mask_prostate_", "")
@@ -159,7 +140,6 @@ def build_dataset_dicts(
                         "image":    image_path,
                         "prostate": os.path.join(mr_folder, prostate_mask),
                         "urethra":  os.path.join(mr_folder, urethra_match[0]),
-                        "rectum":   rectum_path,
                     })
 
         return data
@@ -170,7 +150,7 @@ def build_dataset_dicts(
     return all_data
 
 
-DEFAULT_CACHE_ROOT = os.path.join(r"C:\Users\Gustav\PycharmProjects\PythonProject", "monai_cache")
+DEFAULT_CACHE_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "monai_cache")
 
 
 def resolve_cache_root(cache_root=None):
@@ -217,10 +197,9 @@ def load_center_crop(path, size=CROP_SIZE, spacing=TARGET_SPACING,
     voxel is the overlap-weighted mean of the native voxels it covers.
 
     Slicing the nibabel proxy reads just the native voxels covering the box
-    (1024 x 1024 x 88 as float32 is ~370 MB, more while decompressing — with
-    several DataLoader workers, full reads run out of RAM). Masks (native 0/1)
-    are NOT thresholded afterwards: a mask voxel holds the fraction of it that
-    lies inside the contour, as in DrDryg/lundprobe-uncertainty. Returns
+    (1024 x 1024 x 88 as float32 is ~370 MB). Masks (native 0/1)
+    are not thresholded afterwards: a mask voxel holds the fraction of it that
+    lies inside the contour. Returns
     float32 (*size), zero-padded wherever the box extends past the volume.
     """
     img   = nib.load(path)
@@ -245,8 +224,7 @@ def body_mask_path(image_path):
 
 
 def load_t2_center_crop(path, size=CROP_SIZE, spacing=TARGET_SPACING):
-    """The T2 crop normalised as in DrDryg/lundprobe-uncertainty (add_t2.py +
-    transforms.t2_median): set to 0 outside the body outline (sCT/mask_BODY),
+    """The T2 crop, normalised: set to 0 outside the body outline (sCT/mask_BODY),
     divided by the patient's median T2 intensity inside the body over the kept
     slices (the same 64 central slices as the crop), then area-resampled like
     load_center_crop. Tissue ends up ~1, outside the body 0; the median differs
@@ -417,8 +395,7 @@ def get_dataloaders(
         train_ds = AugmentedDataset(train_persistent, aug_transforms)
         val_ds   = AugmentedDataset(val_persistent,   val_post_transforms)
 
-        # No pin_memory: with 8 workers each prefetching batch-8 3D volumes,
-        # page-locking them failed with "CUDA error: out of memory" on Windows.
+        # No pin_memory: page-locking several prefetched 3D batches can run out of memory.
         train_loader = DataLoader(
             train_ds, batch_size=batch_size, shuffle=True,
             num_workers=num_workers, pin_memory=False, persistent_workers=False,
@@ -465,7 +442,7 @@ def crop_cache_dir(cache_root=None, crop_size=CROP_SIZE, spacing=TARGET_SPACING)
 def get_val_patient_loader(root_dir, organs=("prostate", "urethra"), crop_size=CROP_SIZE,
                            spacing=TARGET_SPACING, cache_root=None, num_workers=0, annotator=None):
     """The validation split (basePart, same split as get_dataloaders) one
-    PATIENT per item, with every annotator's mask of each organ:
+    patient per item, with every annotator's mask of each organ:
     {"image": (1, 1, H, W, D), organ: (1, N_annotators, 1, H, W, D)}. The
     target of the validation is their mean (the rater mean), scored on the
     whole volume without augmentation. With `annotator`, only the patients that

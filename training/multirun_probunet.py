@@ -11,8 +11,11 @@ import subprocess
 import sys
 from datetime import datetime
 
-from comet_settings import COMET_ENV
-from organ_labels import ORGAN_CHOICES, exp_tag
+try:   # Comet credentials, kept out of git; without the file COMET_* come from the environment
+    from comet_settings import COMET_ENV
+except ImportError:
+    COMET_ENV = {}
+from uq.organ_labels import ORGAN_CHOICES, exp_tag
 
 _cli = argparse.ArgumentParser()
 _cli.add_argument("--organs", nargs="+", default=["prostate", "urethra"], choices=ORGAN_CHOICES)
@@ -74,13 +77,13 @@ for i, (organ, beta, latent_dim, convs_fcomb, channels) in enumerate(jobs):
     print(f"\n[{i+1}/{len(jobs)}] {exp_name}")
 
     cmd = [
-        sys.executable, "train_ProbabilisticUNet.py",
+        sys.executable, "-m", "training.train_ProbabilisticUNet",
         "--lr",              str(learning_rate),
         "--beta",            str(beta),
         "--latent",          str(latent_dim),
         "--convs_fcomb",     str(convs_fcomb),
         "--channels",        channels,
-        "--epochs",          "500",
+        "--epochs",          "200",
         "--patience",        "30",
         "--run_id",          run_id,
         "--metrics_dir",     metrics_dir,
@@ -97,12 +100,12 @@ for i, (organ, beta, latent_dim, convs_fcomb, channels) in enumerate(jobs):
     result = subprocess.run(cmd, env=env)
 
     if result.returncode != 0:
-        print(f"  FAILED (exit {result.returncode}) — skipping summary row.")
+        print(f"  FAILED (exit {result.returncode}); skipping summary row.")
         continue
 
     best_metrics_path = os.path.join(metrics_dir, f"{exp_name}_{run_stamp}_best_metrics.json")
     if not os.path.exists(best_metrics_path):
-        print("  No best_metrics file found — skipping.")
+        print("  No best_metrics file found; skipping.")
         continue
 
     with open(best_metrics_path) as f:

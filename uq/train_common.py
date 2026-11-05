@@ -1,7 +1,6 @@
 """
 Optimiser, schedule and validation shared by train_UNet.py,
-train_conditioned_ensemble.py and train_FlowSSN.py, set up as in
-DrDryg/lundprobe-uncertainty (src/lpu/training/loop.py, configs/base.toml):
+train_conditioned_ensemble.py and train_FlowSSN.py:
 
     optimiser   AdamW, lr 1e-3, weight decay 1e-5
     schedule    cosine annealing of the lr over all epochs (200), no plateau steps

@@ -1,6 +1,5 @@
-# Continuous Flow-SSN, urethra: the settings of DrDryg/lundprobe-uncertainty's
-# urethra_t2_1mm_flowssn.toml merged with its base.toml (as train_FlowSSN.py used them).
-# Trained with: python train_FlowSSN.py --organ urethra --epochs 200
+# Flow-SSN settings, urethra.
+# Trained with: python -m training.train_FlowSSN --organ urethra --epochs 200
 
 [data]
 structure = "urethra"
