@@ -18,10 +18,9 @@ One network is trained per organ (prostate, urethra).
 
 ## Installation
 
-Python 3.11 or newer. Install PyTorch for your CUDA version first, then the rest:
+Python 3.11 or newer, then:
 
-```bash
-pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu126
+```
 pip install -r requirements.txt
 ```
 
@@ -54,12 +53,10 @@ Tell the scripts where the data folder is:
 export LUNDPROBE_ROOT=/path/to/data-folder
 ```
 
-(or pass `--root_dir`; the default is `data/lund-probe` inside the repository).
-
-**Preprocessing**, done on the fly by `uq/dataloader_crop.py`: every image and mask is resampled to
+**Preprocessing**, done with `uq/dataloader_crop.py`: every image and mask is resampled to
 1 × 1 × 2.5 mm by area averaging and cropped to the central 256 × 256 × 64 voxels. Masks keep their
 partial-volume fractions as soft targets. The preprocessed volumes are cached in `monai_cache/`
-(change with `LUNDPROBE_CACHE`), so the first epoch is slower than the rest.
+(change with `LUNDPROBE_CACHE`).
 
 ## Experiment logging (optional)
 
@@ -67,17 +64,10 @@ Training logs to [Comet](https://www.comet.com) if `COMET_API_KEY` is set (and o
 `COMET_PROJECT_NAME`, `COMET_WORKSPACE`), either as environment variables or in a file
 `comet_settings.py` in the repository root:
 
-```python
-COMET_ENV = {"COMET_API_KEY": "...", "COMET_PROJECT_NAME": "...", "COMET_WORKSPACE": "..."}
-```
-
-`comet_settings.py` is listed in `.gitignore`; never commit it. Without a key, training runs
-without logging.
-
 ## Training
 
 Run every command from the repository root, as a module (`python -m`). Each `training/multirun_*.py` script trains one network per
-organ with the settings used in the paper and passes any extra option on to the training script.
+organ and passes any extra option on to the training script.
 The trained networks end up in `checkpoints/<run name>/best_model.pth`.
 
 ```bash
@@ -125,7 +115,6 @@ development patients (`uq/method_io.py`, `DEV_PATIENTS`) are `--set dev`.
 `oracle/bootstrap_panel_vs_full.py` computes the oracle reference: per test patient, nine annotators are
 drawn with replacement from the nine, and their mean is scored against all nine annotators with
 the same metrics as the methods (Soft Dice, CoS, J_w, ECE, ACE, and GED of a consensus mask).
-CPU only:
 
 ```bash
 python -m oracle.bootstrap_panel_vs_full
